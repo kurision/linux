@@ -55,17 +55,23 @@ static void put_iova_spaces(struct drm_gem_object *obj, struct drm_gpuvm *vm,
 static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 {
 	struct msm_context *ctx = file->driver_priv;
+	struct msm_drm_private *priv = obj->dev->dev_private;
+	struct drm_gpuvm *vm = ctx->vm;
 	struct drm_exec exec;
+	int refcount;
 
 	update_ctx_mem(file, -obj->size);
 	msm_gem_vma_put(obj);
+	refcount = atomic_dec_return(&to_msm_bo(obj)->handle_count);
 
 	/*
-	 * If VM isn't created yet, nothing to cleanup.  And in fact calling
-	 * put_iova_spaces() with vm=NULL would be bad, in that it will tear-
-	 * down the mappings of shared buffers in other contexts.
+	 * The final handle can belong to an allocator with no GPU VM. On GPUs
+	 * sharing a pagetable, earlier handle closes leave the mapping alive
+	 * until the final handle closes. Complete that deferred teardown.
 	 */
-	if (!ctx->vm)
+	if (!vm && !refcount && priv->gpu)
+		vm = priv->gpu->vm;
+	if (!vm)
 		return;
 
 	/*
@@ -73,7 +79,10 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	 * close, but instead on implicit teardown of the VM when the device
 	 * is closed (see msm_gem_vm_close())
 	 */
-	if (msm_context_is_vmbind(ctx))
+	if (!to_msm_vm(vm)->managed)
+		return;
+
+	if (!to_msm_vm(vm)->pid && refcount > 0)
 		return;
 
 	/*
@@ -83,8 +92,8 @@ static void msm_gem_close(struct drm_gem_object *obj, struct drm_file *file)
 	dma_resv_wait_timeout(obj->resv, DMA_RESV_USAGE_BOOKKEEP, false,
 			      MAX_SCHEDULE_TIMEOUT);
 
-	msm_gem_lock_vm_and_obj(&exec, obj, ctx->vm);
-	put_iova_spaces(obj, ctx->vm, true, "close");
+	msm_gem_lock_vm_and_obj(&exec, obj, vm);
+	put_iova_spaces(obj, vm, true, "close");
 	drm_exec_fini(&exec);     /* drop locks */
 }
 
@@ -1269,6 +1278,7 @@ static int msm_gem_new_impl(struct drm_device *dev, uint32_t flags,
 
 	msm_obj->flags = flags;
 	msm_obj->madv = MSM_MADV_WILLNEED;
+	atomic_set(&msm_obj->handle_count, 1);
 
 	INIT_LIST_HEAD(&msm_obj->node);
 
