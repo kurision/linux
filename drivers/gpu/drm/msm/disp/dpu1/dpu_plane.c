@@ -109,8 +109,8 @@ static struct dpu_kms *_dpu_plane_get_kms(struct drm_plane *plane)
  * @fmt: Pointer to source buffer format
  * @mode: Pointer to drm display mode
  * @pipe_cfg: Pointer to pipe configuration
- * Result: Updates calculated bandwidth in the plane state.
- * BW Equation: src_w * src_h * bpp * fps * (v_total / v_dest)
+ * Return: required bandwidth in bytes per second.
+ * BW Equation: src_w * bpp * fps * v_total * max(1, src_h / dst_h)
  * Prefill BW Equation: line src bytes * line_time
  */
 static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
@@ -119,11 +119,9 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	struct dpu_sw_pipe_cfg *pipe_cfg)
 {
 	int src_width, src_height, dst_height, fps;
-	u64 plane_pixel_rate, plane_bit_rate;
 	u64 plane_prefill_bw;
 	u64 plane_bw;
 	u32 hw_latency_lines;
-	u64 scale_factor;
 	int vbp, vpw, vfp;
 
 	src_width = drm_rect_width(&pipe_cfg->src_rect);
@@ -134,13 +132,10 @@ static u64 _dpu_plane_calc_bw(const struct dpu_mdss_cfg *catalog,
 	vpw = mode->vsync_end - mode->vsync_start;
 	vfp = mode->vsync_start - mode->vdisplay;
 	hw_latency_lines =  catalog->perf->min_prefill_lines;
-	scale_factor = src_height > dst_height ?
-		mult_frac(src_height, 1, dst_height) : 1;
 
-	plane_pixel_rate = src_width * mode->vtotal * fps;
-	plane_bit_rate = plane_pixel_rate * fmt->bpp;
-
-	plane_bw = plane_bit_rate * scale_factor;
+	plane_bw = (u64)src_width * mode->vtotal * fps * fmt->bpp;
+	if (src_height > dst_height)
+		plane_bw = DIV_ROUND_UP_ULL(plane_bw * src_height, dst_height);
 
 	plane_prefill_bw = plane_bw * hw_latency_lines;
 
