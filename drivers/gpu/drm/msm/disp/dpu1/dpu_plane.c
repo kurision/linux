@@ -1051,11 +1051,15 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
 		drm_atomic_get_new_plane_state(state, plane);
 	struct dpu_plane *pdpu = to_dpu_plane(plane);
 	struct dpu_plane_state *pstate = to_dpu_plane_state(new_plane_state);
+	const struct drm_display_mode *mode = &crtc_state->adjusted_mode;
+	const struct msm_format *fmt = msm_framebuffer_format(new_plane_state->fb);
 
 	struct dpu_sw_pipe *pipe;
 	struct dpu_sw_pipe_cfg *pipe_cfg;
 	int ret = 0, i;
 
+	pstate->plane_fetch_bw = 0;
+	pstate->plane_clk = 0;
 	for (i = 0; i < PIPES_PER_PLANE; i++) {
 		pipe = &pstate->pipe[i];
 		pipe_cfg = &pstate->pipe_cfg[i];
@@ -1063,10 +1067,14 @@ static int dpu_plane_atomic_check_sspp(struct drm_plane *plane,
 			continue;
 		DPU_DEBUG_PLANE(pdpu, "pipe %d is in use, validate it\n", i);
 		ret = dpu_plane_atomic_check_pipe(pdpu, pipe, pipe_cfg,
-						  &crtc_state->adjusted_mode,
-						  new_plane_state);
+						  mode, new_plane_state);
 		if (ret)
 			return ret;
+
+		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
+							    mode, pipe_cfg);
+		pstate->plane_clk = max(pstate->plane_clk,
+				       _dpu_plane_calc_clk(mode, pipe_cfg));
 	}
 
 	return 0;
@@ -1565,19 +1573,6 @@ static void dpu_plane_sspp_atomic_update(struct drm_plane *plane,
 
 	if (pstate->needs_qos_remap)
 		pstate->needs_qos_remap = false;
-
-	pstate->plane_fetch_bw = 0;
-	pstate->plane_clk = 0;
-	for (i = 0; i < PIPES_PER_PLANE; i++) {
-		if (!drm_rect_width(&pstate->pipe_cfg[i].src_rect))
-			continue;
-		pstate->plane_fetch_bw += _dpu_plane_calc_bw(pdpu->catalog, fmt,
-							     &crtc->mode, &pstate->pipe_cfg[i]);
-
-		pstate->plane_clk = max(pstate->plane_clk,
-					_dpu_plane_calc_clk(&crtc->mode,
-							    &pstate->pipe_cfg[i]));
-	}
 }
 
 static void _dpu_plane_atomic_disable(struct drm_plane *plane)
