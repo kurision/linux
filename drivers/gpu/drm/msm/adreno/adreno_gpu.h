@@ -11,6 +11,7 @@
 
 #include <linux/firmware.h>
 #include <linux/iopoll.h>
+#include <linux/pm_qos.h>
 
 #include <linux/soc/qcom/ubwc.h>
 
@@ -251,6 +252,13 @@ struct adreno_gpu {
 	bool has_ray_tracing;
 
 	u64 uche_trap_base;
+
+	/*
+	 * CPU latency limit (us) held while the GPU is runtime-active, from the
+	 * board's qcom,pm-qos-active-latency (-1 = none), and its request:
+	 */
+	s32 cpu_latency_us;
+	struct pm_qos_request cpu_latency_req;
 };
 #define to_adreno_gpu(x) container_of(x, struct adreno_gpu, base)
 
