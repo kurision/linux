@@ -16,6 +16,11 @@ bool snapshot_debugbus = false;
 MODULE_PARM_DESC(snapshot_debugbus, "Include debugbus sections in GPU devcoredump (if not fused off)");
 module_param_named(snapshot_debugbus, snapshot_debugbus, bool, 0600);
 
+static int gpu_cpu_latency_us = -1;
+MODULE_PARM_DESC(gpu_cpu_latency_us,
+		 "CPU latency limit in us held while the GPU is powered (-1 = board value from qcom,pm-qos-active-latency (default), -2 = none)");
+module_param(gpu_cpu_latency_us, int, 0644);
+
 int enable_preemption = -1;
 MODULE_PARM_DESC(enable_preemption, "Enable preemption (A7xx+ only) (1=on , 0=disable, -1=auto (default))");
 module_param(enable_preemption, int, 0600);
@@ -306,18 +311,45 @@ static const struct of_device_id dt_match[] = {
 };
 MODULE_DEVICE_TABLE(of, dt_match);
 
+static void adreno_cpu_latency_get(struct adreno_gpu *adreno_gpu)
+{
+	struct pm_qos_request *req = &adreno_gpu->cpu_latency_req;
+	int us = READ_ONCE(gpu_cpu_latency_us);
+
+	if (us == -1)
+		us = adreno_gpu->cpu_latency_us;
+
+	if (us < 0) {
+		if (cpu_latency_qos_request_active(req))
+			cpu_latency_qos_remove_request(req);
+	} else if (cpu_latency_qos_request_active(req)) {
+		cpu_latency_qos_update_request(req, us);
+	} else {
+		cpu_latency_qos_add_request(req, us);
+	}
+}
+
+static void adreno_cpu_latency_put(struct adreno_gpu *adreno_gpu)
+{
+	if (cpu_latency_qos_request_active(&adreno_gpu->cpu_latency_req))
+		cpu_latency_qos_remove_request(&adreno_gpu->cpu_latency_req);
+}
+
 static int adreno_runtime_resume(struct device *dev)
 {
 	struct msm_gpu *gpu = dev_to_gpu(dev);
 	int ret = gpu->funcs->pm_resume(gpu);
 	if (!ret)
 		ret = msm_perfcntr_resume(gpu);
+	if (!ret)
+		adreno_cpu_latency_get(to_adreno_gpu(gpu));
 	return ret;
 }
 
 static int adreno_runtime_suspend(struct device *dev)
 {
 	struct msm_gpu *gpu = dev_to_gpu(dev);
+	int ret;
 
 	/*
 	 * We should be holding a runpm ref, which will prevent
@@ -328,7 +360,11 @@ static int adreno_runtime_suspend(struct device *dev)
 
 	msm_perfcntr_suspend(gpu);
 
-	return gpu->funcs->pm_suspend(gpu);
+	ret = gpu->funcs->pm_suspend(gpu);
+	/* If the GPU stays powered, so does its CPU latency request. */
+	if (!ret)
+		adreno_cpu_latency_put(to_adreno_gpu(gpu));
+	return ret;
 }
 
 static void suspend_scheduler(struct msm_gpu *gpu)

@@ -129,6 +129,13 @@ properties:
       For GMU attached devices a phandle to the GMU device that will
       control the power for the GPU.
 
+  qcom,pm-qos-active-latency:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    description: |
+      CPU wakeup latency limit in microseconds that the driver requests while
+      the GPU is powered, so that the CPUs stay out of idle states whose exit
+      latency would delay the render threads between GPU interrupts.
+
 required:
   - compatible
   - reg

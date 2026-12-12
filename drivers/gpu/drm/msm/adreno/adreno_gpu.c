@@ -1206,6 +1206,10 @@ int adreno_gpu_init(struct drm_device *drm, struct platform_device *pdev,
 
 	adreno_gpu->funcs = funcs;
 	adreno_gpu->info = config->info;
+
+	adreno_gpu->cpu_latency_us = -1;
+	of_property_read_s32(dev->of_node, "qcom,pm-qos-active-latency",
+			     &adreno_gpu->cpu_latency_us);
 	adreno_gpu->chip_id = config->chip_id;
 	adreno_gpu->gmem = config->info->gmem;
 
@@ -1268,6 +1272,13 @@ void adreno_gpu_cleanup(struct adreno_gpu *adreno_gpu)
 
 	if (priv && pm_runtime_enabled(&priv->gpu_pdev->dev))
 		pm_runtime_disable(&priv->gpu_pdev->dev);
+
+	/*
+	 * Only now that runtime PM is disabled: pm_runtime_disable() can still
+	 * run a pending resume, which would add the request again.
+	 */
+	if (cpu_latency_qos_request_active(&adreno_gpu->cpu_latency_req))
+		cpu_latency_qos_remove_request(&adreno_gpu->cpu_latency_req);
 
 	msm_gpu_cleanup(&adreno_gpu->base);
 }
