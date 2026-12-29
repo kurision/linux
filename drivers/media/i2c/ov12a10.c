@@ -57,6 +57,9 @@
 #define OV12A10_REG_VTS			CCI_REG16(0x380e)
 #define OV12A10_VTS_MAX			0x7fff
 
+/* Frame rates offered, where a mode allows them */
+static const u32 ov12a10_frame_rates[] = { 120, 60, 30, 25, 24 };
+
 #define to_ov12a10(_sd)		container_of(_sd, struct ov12a10, sd)
 
 static const s64 ov12a10_link_freq_menu[] = {
@@ -80,6 +83,8 @@ struct ov12a10_mode {
 	u32 exposure;				/* Default exposure value */
 	u32 link_freq_index;
 	u32 pixel_rate;
+	u32 min_fps;				/* Range of the frame rates */
+	u32 max_fps;
 	struct ov12a10_reg_list reg_list;	/* Sensor register setting */
 };
 
@@ -535,6 +540,65 @@ static const struct cci_reg_sequence ov12a10_1920x1080_regs[] = {
 	{ CCI_REG8(0x3813), 0x04 },
 };
 
+static const struct cci_reg_sequence ov12a10_1280x720_regs[] = {
+	{ CCI_REG8(0x0300), 0x06 },
+	{ CCI_REG8(0x0301), 0x02 },
+	{ CCI_REG8(0x0302), 0x48 },
+	{ CCI_REG8(0x0307), 0x01 },
+	{ CCI_REG8(0x0303), 0x01 },
+	{ CCI_REG8(0x030b), 0x06 },
+	{ CCI_REG8(0x030c), 0x02 },
+	{ CCI_REG8(0x030d), 0x88 },
+	{ CCI_REG8(0x0312), 0x11 },
+	{ CCI_REG8(0x0313), 0x09 },
+	{ CCI_REG8(0x3642), 0x10 },
+	{ CCI_REG8(0x3666), 0x00 },
+	{ CCI_REG8(0x366b), 0xa4 },
+	{ CCI_REG8(0x366c), 0x20 },
+	{ CCI_REG8(0x366d), 0xa4 },
+	{ CCI_REG8(0x366e), 0x20 },
+	{ CCI_REG8(0x3714), 0x28 },
+	{ CCI_REG8(0x371a), 0x3e },
+	{ CCI_REG8(0x3737), 0x08 },
+	{ CCI_REG8(0x3739), 0x20 },
+	{ CCI_REG8(0x37c2), 0x14 },
+	{ CCI_REG8(0x37d9), 0x0c },
+	{ CCI_REG8(0x37e3), 0x08 },
+	{ CCI_REG8(0x37e4), 0x36 },
+	{ CCI_REG8(0x37e6), 0x08 },
+	{ CCI_REG8(0x3800), 0x03 },
+	{ CCI_REG8(0x3801), 0x20 },
+	{ CCI_REG8(0x3802), 0x03 },
+	{ CCI_REG8(0x3803), 0x68 },
+	{ CCI_REG8(0x3804), 0x0d },
+	{ CCI_REG8(0x3805), 0x3f },
+	{ CCI_REG8(0x3806), 0x09 },
+	{ CCI_REG8(0x3807), 0x27 },
+	{ CCI_REG8(0x3808), 0x05 },
+	{ CCI_REG8(0x3809), 0x00 },
+	{ CCI_REG8(0x380a), 0x02 },
+	{ CCI_REG8(0x380b), 0xd0 },
+	{ CCI_REG8(0x380c), 0x04 },
+	{ CCI_REG8(0x380d), 0x28 },
+	{ CCI_REG8(0x380e), 0x03 },
+	{ CCI_REG8(0x380f), 0x4c },
+	{ CCI_REG8(0x3810), 0x00 },
+	{ CCI_REG8(0x3811), 0x08 },
+	{ CCI_REG8(0x3813), 0x08 },
+	{ CCI_REG8(0x3814), 0x03 },
+	{ CCI_REG8(0x3816), 0x03 },
+	{ CCI_REG8(0x3820), 0xab },
+	{ CCI_REG8(0x4009), 0x0d },
+	{ CCI_REG8(0x4050), 0x04 },
+	{ CCI_REG8(0x4051), 0x0b },
+	{ CCI_REG8(0x4501), 0x00 },
+	{ CCI_REG8(0x4837), 0x1b },
+	{ CCI_REG8(0x5001), 0x42 },
+	{ CCI_REG8(0x5002), 0x45 },
+	{ CCI_REG8(0x3501), 0x34 },
+	{ CCI_REG8(0x3502), 0x00 },
+};
+
 static const struct ov12a10_mode ov12a10_supported_modes[] = {
 	{
 		.width = 4096,
@@ -544,6 +608,8 @@ static const struct ov12a10_mode ov12a10_supported_modes[] = {
 		.exposure = 1536,
 		.link_freq_index = 0,
 		.pixel_rate = OV12A10_PIXEL_RATE,
+		.min_fps = 24,
+		.max_fps = 25,
 		.reg_list = {
 			.regs = ov12a10_4096x3072_regs,
 			.num_regs = ARRAY_SIZE(ov12a10_4096x3072_regs),
@@ -557,6 +623,8 @@ static const struct ov12a10_mode ov12a10_supported_modes[] = {
 		.exposure = 1536,
 		.link_freq_index = 0,
 		.pixel_rate = OV12A10_PIXEL_RATE,
+		.min_fps = 24,
+		.max_fps = 30,
 		.reg_list = {
 			.regs = ov12a10_3840x2160_regs,
 			.num_regs = ARRAY_SIZE(ov12a10_3840x2160_regs),
@@ -570,6 +638,8 @@ static const struct ov12a10_mode ov12a10_supported_modes[] = {
 		.exposure = 1536,
 		.link_freq_index = 1,
 		.pixel_rate = OV12A10_PIXEL_RATE,
+		.min_fps = 24,
+		.max_fps = 30,
 		.reg_list = {
 			.regs = ov12a10_2048x1536_regs,
 			.num_regs = ARRAY_SIZE(ov12a10_2048x1536_regs),
@@ -583,9 +653,27 @@ static const struct ov12a10_mode ov12a10_supported_modes[] = {
 		.exposure = 1536,
 		.link_freq_index = 1,
 		.pixel_rate = OV12A10_PIXEL_RATE,
+		.min_fps = 24,
+		.max_fps = 60,
 		.reg_list = {
 			.regs = ov12a10_1920x1080_regs,
 			.num_regs = ARRAY_SIZE(ov12a10_1920x1080_regs),
+		},
+	},
+	{
+		/* The middle of the sensor, for slow motion */
+		.width = 1280,
+		.height = 720,
+		.hts = 1064 * 4,
+		.vts = 846,
+		.exposure = 800,
+		.link_freq_index = 1,
+		.pixel_rate = OV12A10_PIXEL_RATE,
+		.min_fps = 120,
+		.max_fps = 120,
+		.reg_list = {
+			.regs = ov12a10_1280x720_regs,
+			.num_regs = ARRAY_SIZE(ov12a10_1280x720_regs),
 		},
 	},
 };
@@ -2459,10 +2547,10 @@ static const struct cci_reg_sequence ov13880_1920x1080_regs[] = {
 	{ CCI_REG8(0x3809), 0x80 },
 	{ CCI_REG8(0x380a), 0x04 },
 	{ CCI_REG8(0x380b), 0x38 },
-	{ CCI_REG8(0x380c), 0x1d },
-	{ CCI_REG8(0x380d), 0x70 },
-	{ CCI_REG8(0x380e), 0x04 },
-	{ CCI_REG8(0x380f), 0xfa },
+	{ CCI_REG8(0x380c), 0x0e },
+	{ CCI_REG8(0x380d), 0xb8 },
+	{ CCI_REG8(0x380e), 0x09 },
+	{ CCI_REG8(0x380f), 0xf4 },
 	{ CCI_REG8(0x3811), 0x08 },
 	{ CCI_REG8(0x3813), 0x04 },
 	{ CCI_REG8(0x3814), 0x31 },
@@ -2637,6 +2725,8 @@ static const struct ov12a10_mode ov13880_supported_modes[] = {
 		.exposure = 1200,
 		.link_freq_index = 0,
 		.pixel_rate = 515961600,
+		.min_fps = 24,
+		.max_fps = 25,
 		.reg_list = {
 			.regs = ov13880_4096x3072_regs,
 			.num_regs = ARRAY_SIZE(ov13880_4096x3072_regs),
@@ -2650,6 +2740,8 @@ static const struct ov12a10_mode ov13880_supported_modes[] = {
 		.exposure = 1200,
 		.link_freq_index = 0,
 		.pixel_rate = 383904000,
+		.min_fps = 24,
+		.max_fps = 30,
 		.reg_list = {
 			.regs = ov13880_3840x2160_regs,
 			.num_regs = ARRAY_SIZE(ov13880_3840x2160_regs),
@@ -2663,6 +2755,8 @@ static const struct ov12a10_mode ov13880_supported_modes[] = {
 		.exposure = 1200,
 		.link_freq_index = 2,
 		.pixel_rate = 287875200,
+		.min_fps = 24,
+		.max_fps = 30,
 		.reg_list = {
 			.regs = ov13880_2048x1536_regs,
 			.num_regs = ARRAY_SIZE(ov13880_2048x1536_regs),
@@ -2671,11 +2765,13 @@ static const struct ov12a10_mode ov13880_supported_modes[] = {
 	{
 		.width = 1920,
 		.height = 1080,
-		.hts = 7536,
-		.vts = 1274,
+		.hts = 3768,
+		.vts = 2548,
 		.exposure = 1200,
 		.link_freq_index = 2,
 		.pixel_rate = 288025920,
+		.min_fps = 24,
+		.max_fps = 60,
 		.reg_list = {
 			.regs = ov13880_1920x1080_regs,
 			.num_regs = ARRAY_SIZE(ov13880_1920x1080_regs),
@@ -2706,6 +2802,18 @@ static const struct ov12a10_chip ov13880_chip = {
 	.gain_min = OV13880_AGAIN_MIN,
 	.gain_max = OV13880_AGAIN_MAX,
 };
+
+/* Frame length for a frame rate, never faster than that */
+static u32 ov12a10_fps_to_vts(const struct ov12a10_mode *mode, u32 fps)
+{
+	return DIV_ROUND_UP(mode->pixel_rate, mode->hts * fps);
+}
+
+static s64 ov12a10_vblank_min(const struct ov12a10_mode *mode)
+{
+	return min(mode->vts, ov12a10_fps_to_vts(mode, mode->max_fps)) -
+	       mode->height;
+}
 
 static int ov12a10_set_ctrl(struct v4l2_ctrl *ctrl)
 {
@@ -2797,7 +2905,8 @@ static int ov12a10_init_controls(struct ov12a10 *ov12a10)
 
 	vblank = mode->vts - mode->height;
 	ov12a10->vblank = v4l2_ctrl_new_std(ctrl_hdlr, &ov12a10_ctrl_ops,
-					     V4L2_CID_VBLANK, vblank,
+					     V4L2_CID_VBLANK,
+					     ov12a10_vblank_min(mode),
 					     OV12A10_VTS_MAX - mode->height, 1,
 					     vblank);
 
@@ -2925,7 +3034,7 @@ static int ov12a10_set_pad_format(struct v4l2_subdev *sd,
 	__v4l2_ctrl_modify_range(ov12a10->hblank, hblank, hblank, 1, hblank);
 
 	vblank = mode->vts - mode->height;
-	__v4l2_ctrl_modify_range(ov12a10->vblank, vblank,
+	__v4l2_ctrl_modify_range(ov12a10->vblank, ov12a10_vblank_min(mode),
 				 OV12A10_VTS_MAX - mode->height, 1, vblank);
 	__v4l2_ctrl_s_ctrl(ov12a10->vblank, vblank);
 
@@ -2972,6 +3081,84 @@ static int ov12a10_enum_frame_size(struct v4l2_subdev *sd,
 	fse->max_width = fse->min_width;
 	fse->min_height = ov12a10->chip->modes[fse->index].height;
 	fse->max_height = fse->min_height;
+
+	return 0;
+}
+
+static int ov12a10_enum_frame_interval(struct v4l2_subdev *sd,
+				       struct v4l2_subdev_state *sd_state,
+				       struct v4l2_subdev_frame_interval_enum *fie)
+{
+	const struct ov12a10 *ov12a10 = to_ov12a10(sd);
+	const struct ov12a10_mode *mode = NULL;
+	unsigned int i, index = fie->index;
+
+	if (fie->code != OV12A10_MBUS_FORMAT)
+		return -EINVAL;
+
+	for (i = 0; i < ov12a10->chip->num_modes; i++)
+		if (ov12a10->chip->modes[i].width == fie->width &&
+		    ov12a10->chip->modes[i].height == fie->height)
+			mode = &ov12a10->chip->modes[i];
+	if (!mode)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(ov12a10_frame_rates); i++) {
+		if (ov12a10_frame_rates[i] < mode->min_fps ||
+		    ov12a10_frame_rates[i] > mode->max_fps)
+			continue;
+		if (index--)
+			continue;
+		fie->interval.numerator = 1;
+		fie->interval.denominator = ov12a10_frame_rates[i];
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int ov12a10_get_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *sd_state,
+				      struct v4l2_subdev_frame_interval *fi)
+{
+	const struct ov12a10 *ov12a10 = to_ov12a10(sd);
+	const struct ov12a10_mode *mode = ov12a10->mode;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	fi->interval.numerator = mode->hts *
+				 (mode->height + ov12a10->vblank->val);
+	fi->interval.denominator = mode->pixel_rate;
+
+	return 0;
+}
+
+/* Rates up to the one of the mode, by the vertical blanking */
+static int ov12a10_set_frame_interval(struct v4l2_subdev *sd,
+				      struct v4l2_subdev_state *sd_state,
+				      struct v4l2_subdev_frame_interval *fi)
+{
+	struct ov12a10 *ov12a10 = to_ov12a10(sd);
+	const struct ov12a10_mode *mode = ov12a10->mode;
+	u32 fps = mode->max_fps;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	if (fi->interval.numerator && fi->interval.denominator)
+		fps = clamp(DIV_ROUND_CLOSEST(fi->interval.denominator,
+					      fi->interval.numerator),
+			    mode->min_fps, mode->max_fps);
+
+	ret = __v4l2_ctrl_s_ctrl(ov12a10->vblank,
+				 ov12a10_fps_to_vts(mode, fps) - mode->height);
+	if (ret)
+		return ret;
+
+	fi->interval.numerator = 1;
+	fi->interval.denominator = fps;
 
 	return 0;
 }
@@ -3028,6 +3215,9 @@ static const struct v4l2_subdev_pad_ops ov12a10_pad_ops = {
 	.get_selection = ov12a10_get_selection,
 	.enum_mbus_code = ov12a10_enum_mbus_code,
 	.enum_frame_size = ov12a10_enum_frame_size,
+	.enum_frame_interval = ov12a10_enum_frame_interval,
+	.get_frame_interval = ov12a10_get_frame_interval,
+	.set_frame_interval = ov12a10_set_frame_interval,
 	.enable_streams = ov12a10_enable_streams,
 	.disable_streams = ov12a10_disable_streams,
 };
