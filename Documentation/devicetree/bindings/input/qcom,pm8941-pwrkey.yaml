@@ -45,6 +45,12 @@ properties:
       Button can wake-up the system.  Only applicable for 'resin', 'pwrkey'
       always wakes the system by default.
 
+  qcom,warm-reset-on-crash:
+    description: |
+      Use a warm reset when the system goes down without an orderly restart,
+      so that the contents of memory (e.g. ramoops) survive a crash.
+    type: boolean
+
   linux,code:
     description:
       The input key-code associated with the power key.  Use the linux event

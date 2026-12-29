@@ -84,14 +84,11 @@ struct pm8941_pwrkey {
 	const struct pm8941_data *data;
 };
 
-static int pm8941_reboot_notify(struct notifier_block *nb,
-				unsigned long code, void *unused)
+static int pm8941_set_ps_hold_type(struct pm8941_pwrkey *pwrkey,
+				   unsigned int reset_type)
 {
-	struct pm8941_pwrkey *pwrkey = container_of(nb, struct pm8941_pwrkey,
-						    reboot_notifier);
 	unsigned int enable_reg;
-	unsigned int reset_type;
-	int error;
+	int error, ret;
 
 	/* PMICs with revision 0 have the enable bit in same register as ctrl */
 	if (pwrkey->revision == 0)
@@ -99,20 +96,50 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 	else
 		enable_reg = PON_PS_HOLD_RST_CTL2;
 
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE,
-				   0);
-	if (error)
+	ret = regmap_update_bits(pwrkey->regmap,
+				 pwrkey->baseaddr + enable_reg,
+				 PON_PS_HOLD_ENABLE,
+				 0);
+	if (ret)
 		dev_err(pwrkey->dev,
 			"unable to clear ps hold reset enable: %d\n",
-			error);
+			ret);
 
 	/*
 	 * Updates of PON_PS_HOLD_ENABLE requires 3 sleep cycles between
 	 * writes.
 	 */
 	usleep_range(100, 1000);
+
+	error = regmap_update_bits(pwrkey->regmap,
+				   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
+				   PON_PS_HOLD_TYPE_MASK,
+				   reset_type);
+	if (error) {
+		dev_err(pwrkey->dev, "unable to set ps hold reset type: %d\n",
+			error);
+		ret = ret ?: error;
+	}
+
+	/* Always re-enable, or the board could no longer restart. */
+	error = regmap_update_bits(pwrkey->regmap,
+				   pwrkey->baseaddr + enable_reg,
+				   PON_PS_HOLD_ENABLE,
+				   PON_PS_HOLD_ENABLE);
+	if (error) {
+		dev_err(pwrkey->dev, "unable to re-set enable: %d\n", error);
+		ret = ret ?: error;
+	}
+
+	return ret;
+}
+
+static int pm8941_reboot_notify(struct notifier_block *nb,
+				unsigned long code, void *unused)
+{
+	struct pm8941_pwrkey *pwrkey = container_of(nb, struct pm8941_pwrkey,
+						    reboot_notifier);
+	unsigned int reset_type;
 
 	switch (code) {
 	case SYS_HALT:
@@ -128,20 +155,7 @@ static int pm8941_reboot_notify(struct notifier_block *nb,
 		break;
 	}
 
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + PON_PS_HOLD_RST_CTL,
-				   PON_PS_HOLD_TYPE_MASK,
-				   reset_type);
-	if (error)
-		dev_err(pwrkey->dev, "unable to set ps hold reset type: %d\n",
-			error);
-
-	error = regmap_update_bits(pwrkey->regmap,
-				   pwrkey->baseaddr + enable_reg,
-				   PON_PS_HOLD_ENABLE,
-				   PON_PS_HOLD_ENABLE);
-	if (error)
-		dev_err(pwrkey->dev, "unable to re-set enable: %d\n", error);
+	pm8941_set_ps_hold_type(pwrkey, reset_type);
 
 	return NOTIFY_DONE;
 }
@@ -401,6 +415,15 @@ static int pm8941_pwrkey_probe(struct platform_device *pdev)
 				error);
 			return error;
 		}
+
+		/*
+		 * A panic does not run the reboot notifier. Default to a warm
+		 * reset so that memory, and with it ramoops, survives a crash.
+		 */
+		if (of_property_read_bool(pdev->dev.of_node,
+					  "qcom,warm-reset-on-crash"))
+			pm8941_set_ps_hold_type(pwrkey,
+						PON_PS_HOLD_TYPE_WARM_RESET);
 	}
 
 	wakeup = pwrkey->data->wakeup_source_default ||

@@ -25,14 +25,20 @@
 #include <linux/irq.h>
 #include <linux/kernel.h>
 #include <linux/module.h>
+#include <linux/pm_wakeup.h>
 #include <linux/property.h>
 #include <linux/ratelimit.h>
 #include <linux/regmap.h>
 #include <linux/regulator/consumer.h>
 #include <linux/slab.h>
+#include <linux/spinlock.h>
+#include <linux/sysctl.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 
 #include <linux/unaligned.h>
+
+#include <drm/drm_panel.h>
 
 #define WORK_REGISTER_THRESHOLD		0x00
 #define WORK_REGISTER_REPORT_RATE	0x08
@@ -67,6 +73,10 @@
 #define TOUCH_EVENT_UP			0x01
 #define TOUCH_EVENT_ON			0x02
 #define TOUCH_EVENT_RESERVED		0x03
+
+#define EDT_GESTURE_ENABLE		0xd0
+#define EDT_GESTURE_OUTPUT		0xd3
+#define EDT_GESTURE_DOUBLE_TAP		0x24
 
 #define EDT_NAME_LEN			23
 #define EDT_SWITCH_MODE_RETRIES		10
@@ -143,6 +153,22 @@ struct edt_ft5x06_ts_data {
 	char fw_version[EDT_NAME_LEN];
 
 	struct edt_reg_addr reg_addr;
+
+	bool gesture_wakeup;
+	bool gesture_active;
+	bool irq_wake_enabled;
+	bool gesture_irq_held;
+	/* state_lock protects the panel follower's intent, not I2C transfers. */
+	spinlock_t state_lock;
+	bool display_off;
+	bool gesture_requested;
+	bool pm_blocked;
+	struct work_struct display_work;
+	struct drm_panel_follower panel_follower;
+	int dt2w_enable;
+	struct ctl_table dt2w_table[1];
+	struct ctl_table_header *sysctl_header;
+
 	enum edt_ver version;
 	unsigned int crc_errors;
 	unsigned int header_errors;
@@ -302,6 +328,35 @@ static irqreturn_t edt_ft5x06_ts_isr(int irq, void *dev_id)
 	u8 rdbuf[63];
 	int i, type, x, y, id;
 	int error;
+
+	/* Transitions disable and drain this IRQ before changing controller mode. */
+	if (READ_ONCE(tsdata->gesture_active)) {
+		unsigned int gesture;
+
+		error = regmap_read(tsdata->regmap, EDT_GESTURE_OUTPUT, &gesture);
+		/*
+		 * The controller can hold SCL on the first read after a gesture
+		 * wake; the adapter resets on the timeout, so read once more
+		 * rather than lose the wake.
+		 */
+		if (error == -ETIMEDOUT)
+			error = regmap_read(tsdata->regmap, EDT_GESTURE_OUTPUT,
+					    &gesture);
+		if (error) {
+			dev_err_ratelimited(dev, "Unable to read gesture: %d\n", error);
+		} else if (gesture == EDT_GESTURE_DOUBLE_TAP) {
+			dev_dbg_ratelimited(dev, "double tap gesture\n");
+			pm_wakeup_event(dev, 500);
+			input_report_key(tsdata->input, KEY_WAKEUP, 1);
+			input_sync(tsdata->input);
+			input_report_key(tsdata->input, KEY_WAKEUP, 0);
+			input_sync(tsdata->input);
+		} else {
+			dev_dbg_ratelimited(dev, "gesture %#04x ignored\n",
+					    gesture);
+		}
+		return IRQ_HANDLED;
+	}
 
 	memset(rdbuf, 0, sizeof(rdbuf));
 	error = regmap_bulk_read(tsdata->regmap, tsdata->tdata_cmd, rdbuf,
@@ -587,6 +642,238 @@ static void edt_ft5x06_restore_reg_parameters(struct edt_ft5x06_ts_data *tsdata)
 			     tsdata->report_rate);
 }
 
+/* IRQ drained and mutex held by the caller throughout each transition. */
+static void edt_ft5x06_release_input(struct edt_ft5x06_ts_data *tsdata)
+{
+	int i;
+
+	for (i = 0; i < tsdata->max_support_points; i++) {
+		input_mt_slot(tsdata->input, i);
+		input_mt_report_slot_state(tsdata->input, MT_TOOL_FINGER, false);
+	}
+	input_mt_report_pointer_emulation(tsdata->input, false);
+	input_sync(tsdata->input);
+}
+
+static void edt_ft5x06_gesture_reset(struct edt_ft5x06_ts_data *tsdata)
+{
+	gpiod_set_value_cansleep(tsdata->reset_gpio, 1);
+	usleep_range(5000, 6000);
+	gpiod_set_value_cansleep(tsdata->reset_gpio, 0);
+	msleep(500);
+	edt_ft5x06_restore_reg_parameters(tsdata);
+}
+
+static int edt_ft5x06_gesture_enter(struct edt_ft5x06_ts_data *tsdata)
+{
+	static const u8 masks[] = { 0xd1, 0xd2, 0xd5, 0xd6, 0xd7, 0xd8 };
+	struct device *dev = &tsdata->client->dev;
+	unsigned int state = 0;
+	int attempt, i, ret;
+
+	if (tsdata->factory_mode)
+		return -EBUSY;
+
+	edt_ft5x06_release_input(tsdata);
+	for (attempt = 0; attempt < 10; attempt++) {
+		for (i = 0; i < ARRAY_SIZE(masks); i++) {
+			ret = regmap_write(tsdata->regmap, masks[i], 0xff);
+			if (ret)
+				goto reset;
+		}
+		ret = regmap_write(tsdata->regmap, EDT_GESTURE_ENABLE, 1);
+		if (ret)
+			goto reset;
+		usleep_range(10000, 11000);
+		ret = regmap_read(tsdata->regmap, EDT_GESTURE_ENABLE, &state);
+		if (ret)
+			goto reset;
+		if (state == 1)
+			break;
+	}
+	if (state != 1) {
+		ret = -ETIMEDOUT;
+		goto reset;
+	}
+
+	ret = device_wakeup_enable(dev);
+	if (ret)
+		goto reset;
+	ret = enable_irq_wake(tsdata->client->irq);
+	if (ret) {
+		device_wakeup_disable(dev);
+		goto reset;
+	}
+	tsdata->irq_wake_enabled = true;
+	WRITE_ONCE(tsdata->gesture_active, true);
+	dev_dbg(dev, "gesture mode enabled, D0=%u\n", state);
+	return 0;
+
+reset:
+	dev_warn(dev, "gesture entry failed: %d (D0=%u)\n", ret, state);
+	edt_ft5x06_gesture_reset(tsdata);
+	return ret;
+}
+
+static int edt_ft5x06_gesture_leave(struct edt_ft5x06_ts_data *tsdata)
+{
+	int ret;
+
+	if (tsdata->irq_wake_enabled) {
+		ret = disable_irq_wake(tsdata->client->irq);
+		if (ret)
+			dev_warn(&tsdata->client->dev,
+				 "failed to disable IRQ wake: %d\n", ret);
+		else
+			tsdata->irq_wake_enabled = false;
+	}
+	edt_ft5x06_gesture_reset(tsdata);
+	WRITE_ONCE(tsdata->gesture_active, false);
+	device_wakeup_disable(&tsdata->client->dev);
+	return 0;
+}
+
+/* Only the single worker, or PM/teardown after draining it, may call this. */
+static void edt_ft5x06_display_update(struct edt_ft5x06_ts_data *tsdata)
+{
+	bool requested;
+	int ret = 0;
+
+	spin_lock_irq(&tsdata->state_lock);
+	requested = tsdata->display_off && tsdata->gesture_requested;
+	spin_unlock_irq(&tsdata->state_lock);
+	if (requested == tsdata->gesture_active)
+		return;
+
+	/* The ISR takes no mutex; existing factory-mode paths drain it too. */
+	disable_irq(tsdata->client->irq);
+	mutex_lock(&tsdata->mutex);
+	if (requested)
+		ret = edt_ft5x06_gesture_enter(tsdata);
+	else
+		ret = edt_ft5x06_gesture_leave(tsdata);
+	mutex_unlock(&tsdata->mutex);
+	enable_irq(tsdata->client->irq);
+	if (ret)
+		dev_warn(&tsdata->client->dev, "display transition failed: %d\n", ret);
+}
+
+static void edt_ft5x06_display_work(struct work_struct *work)
+{
+	struct edt_ft5x06_ts_data *tsdata =
+		container_of(work, struct edt_ft5x06_ts_data, display_work);
+	bool blocked;
+
+	spin_lock_irq(&tsdata->state_lock);
+	blocked = tsdata->pm_blocked;
+	spin_unlock_irq(&tsdata->state_lock);
+	if (!blocked)
+		edt_ft5x06_display_update(tsdata);
+}
+
+static void edt_ft5x06_display_event(struct edt_ft5x06_ts_data *tsdata, bool off)
+{
+	spin_lock_irq(&tsdata->state_lock);
+	if (off && !tsdata->display_off)
+		tsdata->gesture_requested = READ_ONCE(tsdata->dt2w_enable);
+	tsdata->display_off = off;
+	/* Queue under the gate: PM cannot miss a late follower call. */
+	if (!tsdata->pm_blocked)
+		schedule_work(&tsdata->display_work);
+	spin_unlock_irq(&tsdata->state_lock);
+}
+
+static int edt_ft5x06_panel_prepared(struct drm_panel_follower *follower)
+{
+	edt_ft5x06_display_event(container_of(follower, struct edt_ft5x06_ts_data,
+					      panel_follower), false);
+	return 0;
+}
+
+static int edt_ft5x06_panel_unpreparing(struct drm_panel_follower *follower)
+{
+	edt_ft5x06_display_event(container_of(follower, struct edt_ft5x06_ts_data,
+					      panel_follower), true);
+	return 0;
+}
+
+static const struct drm_panel_follower_funcs edt_ft5x06_panel_follower_funcs = {
+	.panel_prepared = edt_ft5x06_panel_prepared,
+	.panel_unpreparing = edt_ft5x06_panel_unpreparing,
+};
+
+static int edt_ft5x06_dt2w_sysctl(const struct ctl_table *table, int write,
+				  void *buffer, size_t *lenp, loff_t *ppos)
+{
+	struct ctl_table tmp = *table;
+	int value = READ_ONCE(*(int *)table->data);
+	int ret;
+
+	tmp.data = &value;
+	ret = proc_dointvec_minmax(&tmp, write, buffer, lenp, ppos);
+	if (!ret && write)
+		WRITE_ONCE(*(int *)table->data, value);
+	return ret;
+}
+
+static void edt_ft5x06_gesture_cleanup(void *arg)
+{
+	struct edt_ft5x06_ts_data *tsdata = arg;
+
+	unregister_sysctl_table(tsdata->sysctl_header);
+	drm_panel_remove_follower(&tsdata->panel_follower);
+	cancel_work_sync(&tsdata->display_work);
+	disable_irq(tsdata->client->irq);
+	mutex_lock(&tsdata->mutex);
+	if (tsdata->gesture_active && edt_ft5x06_gesture_leave(tsdata))
+		dev_warn(&tsdata->client->dev, "failed to disarm gesture IRQ wake\n");
+	mutex_unlock(&tsdata->mutex);
+	device_wakeup_disable(&tsdata->client->dev);
+	device_set_wakeup_capable(&tsdata->client->dev, false);
+	/* Leave IRQ disabled until devres frees it, before cutting supplies. */
+}
+
+static int edt_ft5x06_gesture_init(struct edt_ft5x06_ts_data *tsdata)
+{
+	struct device *dev = &tsdata->client->dev;
+	int ret;
+
+	if (!tsdata->gesture_wakeup)
+		return 0;
+
+	spin_lock_init(&tsdata->state_lock);
+	INIT_WORK(&tsdata->display_work, edt_ft5x06_display_work);
+	tsdata->panel_follower.funcs = &edt_ft5x06_panel_follower_funcs;
+	device_set_wakeup_capable(dev, true);
+	ret = drm_panel_add_follower(dev, &tsdata->panel_follower);
+	if (ret)
+		goto clear_capable;
+
+	/* ROM ABI: one gesture-capable touchscreen per phone, default off. */
+	tsdata->dt2w_table[0] = (struct ctl_table) {
+		.procname = "enable_dt2w",
+		.data = &tsdata->dt2w_enable,
+		.maxlen = sizeof(tsdata->dt2w_enable),
+		.mode = 0644,
+		.proc_handler = edt_ft5x06_dt2w_sysctl,
+		.extra1 = SYSCTL_ZERO,
+		.extra2 = SYSCTL_ONE,
+	};
+	tsdata->sysctl_header = register_sysctl("dev/xiaomi_msm8953_touchscreen",
+						tsdata->dt2w_table);
+	if (!tsdata->sysctl_header) {
+		ret = -ENOMEM;
+		drm_panel_remove_follower(&tsdata->panel_follower);
+		cancel_work_sync(&tsdata->display_work);
+		goto clear_capable;
+	}
+	return devm_add_action_or_reset(dev, edt_ft5x06_gesture_cleanup, tsdata);
+
+clear_capable:
+	device_set_wakeup_capable(dev, false);
+	return ret;
+}
+
 #ifdef CONFIG_DEBUG_FS
 static int edt_ft5x06_factory_mode(struct edt_ft5x06_ts_data *tsdata)
 {
@@ -843,8 +1130,11 @@ static int edt_ft5x06_ts_identify(struct i2c_client *client,
 	 * to have garbage in there
 	 */
 	memset(rdbuf, 0, sizeof(rdbuf));
-	error = regmap_bulk_read(tsdata->regmap, 0xBB, rdbuf, EDT_NAME_LEN - 1);
-	if (error)
+identify:	error = regmap_bulk_read(tsdata->regmap, 0xBB, rdbuf, EDT_NAME_LEN - 1);
+	if (error == -ETIMEDOUT)
+		goto identify;
+
+	if(error)
 		return error;
 
 	/* Probe content for something consistent.
@@ -1255,6 +1545,17 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		return error;
 	}
 
+	tsdata->gesture_wakeup = device_property_read_bool(&client->dev,
+							   "edt,gesture-wakeup");
+	if (tsdata->gesture_wakeup &&
+	    (!IS_ENABLED(CONFIG_DRM_PANEL) || !IS_ENABLED(CONFIG_SYSCTL) ||
+	     !IS_ENABLED(CONFIG_PM_SLEEP) || !tsdata->reset_gpio ||
+	     !drm_is_panel_follower(&client->dev) ||
+	     tsdata->version != GENERIC_FT || device_may_wakeup(&client->dev))) {
+		dev_warn(&client->dev, "gesture wakeup is not supported here\n");
+		tsdata->gesture_wakeup = false;
+	}
+
 	/*
 	 * Dummy read access. EP0700MLP1 returns bogus data on the first
 	 * register read access and ignores writes.
@@ -1290,8 +1591,10 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 		"Model \"%s\", Rev. \"%s\", %dx%d sensors\n",
 		tsdata->name, tsdata->fw_version, tsdata->num_x, tsdata->num_y);
 
-	input->name = tsdata->name;
+	input->name = "focaltech";
 	input->id.bustype = BUS_I2C;
+	if (tsdata->gesture_wakeup)
+		input_set_capability(input, EV_KEY, KEY_WAKEUP);
 
 	input_set_abs_params(input, ABS_MT_POSITION_X,
 			     0, tsdata->num_x * 64 - 1, 0, 0);
@@ -1324,6 +1627,11 @@ static int edt_ft5x06_ts_probe(struct i2c_client *client)
 	if (error)
 		return error;
 
+	error = edt_ft5x06_gesture_init(tsdata);
+	if (error)
+		return dev_err_probe(&client->dev, error,
+				     "failed to set up gesture wakeup\n");
+
 	edt_ft5x06_ts_prepare_debugfs(tsdata);
 
 	dev_dbg(&client->dev,
@@ -1349,7 +1657,29 @@ static int edt_ft5x06_ts_suspend(struct device *dev)
 	struct gpio_desc *reset_gpio = tsdata->reset_gpio;
 	int ret;
 
-	if (device_may_wakeup(dev))
+	if (tsdata->gesture_wakeup) {
+		spin_lock_irq(&tsdata->state_lock);
+		tsdata->pm_blocked = true;
+		spin_unlock_irq(&tsdata->state_lock);
+		cancel_work_sync(&tsdata->display_work);
+		/* Finish the transition before the parent I2C adapter suspends. */
+		edt_ft5x06_display_update(tsdata);
+		if (tsdata->gesture_active) {
+			/*
+			 * A double tap that wakes the system is replayed when
+			 * the handler is enabled again. Hold the handler until
+			 * the whole system has resumed, so the gesture read
+			 * runs after every device, the I2C adapter included,
+			 * is back; the line still wakes, as the GPIO chip
+			 * re-enables disabled wake IRQs on suspend.
+			 */
+			disable_irq(client->irq);
+			tsdata->gesture_irq_held = true;
+			return 0;
+		}
+	}
+
+	if (!tsdata->gesture_wakeup && device_may_wakeup(dev))
 		return 0;
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
@@ -1391,11 +1721,15 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
 	int ret = 0;
 
-	if (device_may_wakeup(dev))
-		return 0;
+	/* The gesture IRQ is released in complete(). */
+	if (tsdata->gesture_wakeup && tsdata->gesture_active)
+		goto unblock;
+
+	if (!tsdata->gesture_wakeup && device_may_wakeup(dev))
+		goto unblock;
 
 	if (tsdata->suspend_mode == EDT_PMODE_NOT_SUPPORTED)
-		return 0;
+		goto unblock;
 
 	if (tsdata->suspend_mode == EDT_PMODE_POWEROFF) {
 		struct gpio_desc *reset_gpio = tsdata->reset_gpio;
@@ -1414,7 +1748,7 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		ret = regulator_enable(tsdata->iovcc);
 		if (ret) {
 			dev_err(dev, "Failed to enable iovcc\n");
-			return ret;
+			goto unblock;
 		}
 
 		/* Delay enabling VCC for > 10us (T_ivd) after IOVCC */
@@ -1424,7 +1758,7 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		if (ret) {
 			dev_err(dev, "Failed to enable vcc\n");
 			regulator_disable(tsdata->iovcc);
-			return ret;
+			goto unblock;
 		}
 
 		usleep_range(1000, 2000);
@@ -1444,11 +1778,35 @@ static int edt_ft5x06_ts_resume(struct device *dev)
 		gpiod_set_value_cansleep(wake_gpio, 1);
 	}
 
+unblock:
+	if (tsdata->gesture_wakeup) {
+		spin_lock_irq(&tsdata->state_lock);
+		tsdata->pm_blocked = false;
+		schedule_work(&tsdata->display_work);
+		spin_unlock_irq(&tsdata->state_lock);
+	}
 	return ret;
 }
 
-static DEFINE_SIMPLE_DEV_PM_OPS(edt_ft5x06_ts_pm_ops,
-				edt_ft5x06_ts_suspend, edt_ft5x06_ts_resume);
+static void edt_ft5x06_ts_complete(struct device *dev)
+{
+	struct i2c_client *client = to_i2c_client(dev);
+	struct edt_ft5x06_ts_data *tsdata = i2c_get_clientdata(client);
+
+	/*
+	 * complete() also runs when the system suspend was aborted before
+	 * this device suspended, so release only an IRQ that suspend held.
+	 */
+	if (tsdata->gesture_irq_held) {
+		tsdata->gesture_irq_held = false;
+		enable_irq(client->irq);
+	}
+}
+
+static const struct dev_pm_ops edt_ft5x06_ts_pm_ops = {
+	SYSTEM_SLEEP_PM_OPS(edt_ft5x06_ts_suspend, edt_ft5x06_ts_resume)
+	.complete = pm_sleep_ptr(edt_ft5x06_ts_complete),
+};
 
 static const struct edt_i2c_chip_data edt_ft5x06_data = {
 	.max_support_points = 5,
