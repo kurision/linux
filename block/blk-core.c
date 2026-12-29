@@ -1297,6 +1297,12 @@ void blk_finish_plug(struct blk_plug *plug)
 {
 	if (plug == current->plug) {
 		__blk_flush_plug(plug, false);
+		/*
+		 * Clear PF_BLOCK_TS before detaching the plug: when preempted
+		 * in between, blk_plug_invalidate_ts() would otherwise see the
+		 * flag set and dereference a NULL plug.
+		 */
+		barrier();
 		current->plug = NULL;
 	}
 }
