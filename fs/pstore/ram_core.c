@@ -155,14 +155,25 @@ static void persistent_ram_update_header_ecc(struct persistent_ram_zone *prz)
 				  prz->par_header);
 }
 
-static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
+static void persistent_ram_ecc_old(struct persistent_ram_zone *prz, bool probe)
 {
 	struct persistent_ram_buffer *buffer = prz->buffer;
 	uint8_t *block;
 	uint8_t *par;
+	uint8_t *copy = NULL;
 
 	if (!prz->ecc_info.ecc_size)
 		return;
+
+	/*
+	 * The decoder reads every byte once per parity symbol. The buffer is
+	 * mapped uncached, so decode a copy and write a block back only when
+	 * it was corrected. Only at probe: later a crash dump can be written
+	 * at the same time, and writing back a whole block could overwrite it.
+	 * Without memory for the copy, decode in place.
+	 */
+	if (probe)
+		copy = kmalloc(prz->ecc_info.block_size, GFP_KERNEL);
 
 	block = buffer->data;
 	par = prz->par_buffer;
@@ -171,8 +182,12 @@ static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
 		int size = prz->ecc_info.block_size;
 		if (block + size > buffer->data + prz->buffer_size)
 			size = buffer->data + prz->buffer_size - block;
-		numerr = persistent_ram_decode_rs8(prz, block, size, par);
+		if (copy)
+			memcpy_fromio(copy, block, size);
+		numerr = persistent_ram_decode_rs8(prz, copy ?: block, size, par);
 		if (numerr > 0) {
+			if (copy)
+				memcpy_toio(block, copy, size);
 			pr_devel("error in block %p, %d\n", block, numerr);
 			prz->corrected_bytes += numerr;
 		} else if (numerr < 0) {
@@ -182,6 +197,8 @@ static void persistent_ram_ecc_old(struct persistent_ram_zone *prz)
 		block += prz->ecc_info.block_size;
 		par += prz->ecc_info.ecc_size;
 	}
+
+	kfree(copy);
 }
 
 static int persistent_ram_init_ecc(struct persistent_ram_zone *prz,
@@ -287,7 +304,8 @@ static int notrace persistent_ram_update_user(struct persistent_ram_zone *prz,
 	return ret;
 }
 
-void persistent_ram_save_old(struct persistent_ram_zone *prz)
+static void __persistent_ram_save_old(struct persistent_ram_zone *prz,
+				      bool probe)
 {
 	struct persistent_ram_buffer *buffer = prz->buffer;
 	size_t size = buffer_size(prz);
@@ -308,7 +326,7 @@ void persistent_ram_save_old(struct persistent_ram_zone *prz)
 		persistent_ram_free_old(prz);
 
 	if (!prz->old_log) {
-		persistent_ram_ecc_old(prz);
+		persistent_ram_ecc_old(prz, probe);
 		prz->old_log = kvzalloc(size, GFP_KERNEL);
 	}
 	if (!prz->old_log) {
@@ -319,6 +337,11 @@ void persistent_ram_save_old(struct persistent_ram_zone *prz)
 	prz->old_log_size = size;
 	memcpy_fromio(prz->old_log, &buffer->data[start], size - start);
 	memcpy_fromio(prz->old_log + size - start, &buffer->data[0], start);
+}
+
+void persistent_ram_save_old(struct persistent_ram_zone *prz)
+{
+	__persistent_ram_save_old(prz, false);
 }
 
 int notrace persistent_ram_write(struct persistent_ram_zone *prz,
@@ -557,7 +580,7 @@ static int persistent_ram_post_init(struct persistent_ram_zone *prz, u32 sig,
 		} else {
 			pr_debug("found existing buffer, size %zu, start %zu\n",
 				 buffer_size(prz), buffer_start(prz));
-			persistent_ram_save_old(prz);
+			__persistent_ram_save_old(prz, true);
 		}
 	} else {
 		pr_debug("no valid data in buffer (sig = 0x%08x)\n",
