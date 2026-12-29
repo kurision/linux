@@ -432,16 +432,28 @@ static irqreturn_t bmi160_trigger_handler(int irq, void *p)
 	struct iio_poll_func *pf = p;
 	struct iio_dev *indio_dev = pf->indio_dev;
 	struct bmi160_data *data = iio_priv(indio_dev);
+	unsigned int len = iio_get_masklength(indio_dev);
 	int i, ret, j = 0, base = BMI160_REG_DATA_MAGN_XOUT_L;
-	__le16 sample;
+	__le16 samples[BMI160_SCAN_TIMESTAMP];
+	unsigned int first, last;
 
-	iio_for_each_active_channel(indio_dev, i) {
-		ret = regmap_bulk_read(data->regmap, base + i * sizeof(sample),
-				       &sample, sizeof(sample));
-		if (ret)
-			goto done;
-		data->buf[j++] = sample;
-	}
+	first = find_first_bit(indio_dev->active_scan_mask, len);
+	last = find_last_bit(indio_dev->active_scan_mask, len);
+	if (last >= ARRAY_SIZE(samples))
+		goto done;
+
+	/*
+	 * The data registers follow the scan order. Read them in one transfer,
+	 * so that a sample is consistent and slow buses carry less overhead.
+	 */
+	ret = regmap_bulk_read(data->regmap, base + first * sizeof(*samples),
+			       &samples[first],
+			       (last - first + 1) * sizeof(*samples));
+	if (ret)
+		goto done;
+
+	iio_for_each_active_channel(indio_dev, i)
+		data->buf[j++] = samples[i];
 
 	iio_push_to_buffers_with_timestamp(indio_dev, data->buf, pf->timestamp);
 done:
