@@ -157,94 +157,22 @@
 };
 
 /*
- * CPU overclock for speed bin 2. Every step is a boost OPP: they stay off
- * until 1 is written to /sys/devices/system/cpu/cpufreq/boost.
+ * CPU overclock for speed bin 2. By cycle counts and run times the CPU runs
+ * at 2112 MHz for every higher rate as well, only at a higher voltage. The
+ * performance state is that of the 2150.4 MHz step of the older kernels.
  */
 &cpr_opp {
 	cpr_opp_21504: opp-21504 { opp-level = <21504>; };
-	cpr_opp_23040: opp-23040 { opp-level = <23040>; };
-	cpr_opp_24000: opp-24000 { opp-level = <24000>; };
-	cpr_opp_24960: opp-24960 { opp-level = <24960>; };
-	cpr_opp_25920: opp-25920 { opp-level = <25920>; };
-	cpr_opp_26880: opp-26880 { opp-level = <26880>; };
-	cpr_opp_27840: opp-27840 { opp-level = <27840>; };
 };
 
 &cpu_opp {
-	opp-2150400 {
-		opp-hz = /bits/ 64 <2150400000>;
+	opp-2112000 {
+		opp-hz = /bits/ 64 <2112000000>;
 		opp-peak-kBps = <7400000>, <787200>;
 		opp-avg-kBps = <512000>, <0>;
 		opp-supported-hw = <0x04>;
 		required-opps = <&cpr_opp_21504>;
 		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2304000 {
-		opp-hz = /bits/ 64 <2304000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_23040>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2400000 {
-		opp-hz = /bits/ 64 <2400000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_24000>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2496000 {
-		opp-hz = /bits/ 64 <2496000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_24960>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2592000 {
-		opp-hz = /bits/ 64 <2592000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_25920>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2688000 {
-		opp-hz = /bits/ 64 <2688000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_26880>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	opp-2784000 {
-		opp-hz = /bits/ 64 <2784000000>;
-		opp-peak-kBps = <7400000>, <787200>;
-		opp-avg-kBps = <512000>, <0>;
-		opp-supported-hw = <0x04>;
-		required-opps = <&cpr_opp_27840>;
-		clock-latency-ns = <1000000>;
-		turbo-mode;
-	};
-
-	/* Bin 7 runs this at stock, so extend the SoC entry to bin 2. */
-	opp-2208000 {
-		opp-supported-hw = <0x84>;
-		turbo-mode;
 	};
 };
 
@@ -475,7 +403,7 @@
 
 /*
  * All eight CPUs share the cooling device registered on CPU0. States count
- * down from 2784 MHz: 8 is 2016 MHz, 15 is 652.8 MHz. Drop the boost steps
+ * down from 2112 MHz: 1 is 2016 MHz, 8 is 652.8 MHz. Drop the overclock
  * at 80 C and go to the lowest frequency at 88 C.
  */
 &{/thermal-zones/cpu0-thermal} {
@@ -489,12 +417,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu0_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -510,12 +438,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu1_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -531,12 +459,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu2_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -552,12 +480,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu3_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -573,12 +501,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu4_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -594,12 +522,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu5_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -615,12 +543,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu6_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };
@@ -636,12 +564,12 @@
 
 	cooling-maps {
 		map0 {
-			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+			cooling-device = <&cpu0 1 THERMAL_NO_LIMIT>;
 		};
 
 		map1 {
 			trip = <&cpu7_backstop>;
-			cooling-device = <&cpu0 15 15>;
+			cooling-device = <&cpu0 8 8>;
 		};
 	};
 };

@@ -72,8 +72,7 @@ static const struct alpha_pll_config apcs_sdm632_cci_pll_config = {
 static const struct pll_vco sdm632_pwr_vco = VCO(0, 614400000, 2016000000);
 static const struct pll_vco sdm632_perf_vco = VCO(0, 633600000, 2016000000);
 static const struct pll_vco sdm632_cci_vco = VCO(2, 500000000, 1000000000);
-/* Rates above 2208 MHz are only reachable through board boost OPPs */
-static const struct pll_vco msm8953_vco = VCO(0, 652800000, 2784000000);
+static const struct pll_vco msm8953_vco = VCO(0, 652800000, 2208000000);
 
 static int apcs_register_pll(struct device *dev, int id, struct clk_hw **hws)
 {
