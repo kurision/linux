@@ -505,6 +505,17 @@ config VIDEO_OV08X40
 	  To compile this driver as a module, choose M here: the
 	  module will be called ov08x40.
 
+config VIDEO_OV12A10
+	tristate "OmniVision OV12A10 and OV13880 sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the OmniVision OV12A10
+	  and OV13880 raw image sensors, the rear wide and tele cameras of
+	  the Xiaomi Mi A1.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called ov12a10.
+
 config VIDEO_OV13858
 	tristate "OmniVision OV13858 sensor support"
 	help
@@ -851,6 +862,16 @@ config VIDEO_S5K5BAF
 	help
 	  This is a V4L2 sensor driver for Samsung S5K5BAF 2M
 	  camera sensor with an embedded SoC image signal processor.
+
+config VIDEO_S5K5E8YX
+	tristate "Samsung S5K5E8YX sensor support"
+	select V4L2_CCI_I2C
+	help
+	  This is a Video4Linux2 sensor driver for the Samsung S5K5E8YX
+	  raw image sensor, the front camera of the Xiaomi Mi A1.
+
+	  To compile this driver as a module, choose M here: the
+	  module will be called s5k5e8yx.
 
 config VIDEO_S5K6A3
 	tristate "Samsung S5K6A3 sensor support"
