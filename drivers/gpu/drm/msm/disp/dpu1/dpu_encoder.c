@@ -2263,6 +2263,14 @@ void dpu_encoder_helper_phys_cleanup(struct dpu_encoder_phys *phys_enc)
 
 	ctl->ops.reset(ctl);
 
+	/*
+	 * The mask still has the pipes of the last commit. The timing engine is
+	 * off, so flushing them again leaves their bits set in the hardware
+	 * until a pipe is used again, and the first commits after the next
+	 * enable time out waiting for them.
+	 */
+	ctl->ops.clear_pending_flush(ctl);
+
 	dpu_encoder_helper_reset_mixers(phys_enc);
 
 	/*
