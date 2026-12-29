@@ -648,6 +648,15 @@
 	status = "okay";
 };
 
+/*
+ * Digital core of both rear cameras. The stock kernel runs the tele camera at
+ * 1.2 V and the wide one at 1.1 to 1.2 V.
+ */
+&pm8953_l2 {
+	regulator-min-microvolt = <1200000>;
+	regulator-max-microvolt = <1200000>;
+};
+
 &pm8953_pwrkey {
 	qcom,warm-reset-on-crash;
 };
