@@ -214,6 +214,10 @@
 &pmi8950_haptics {
 	qcom,actuator-type = <HAP_TYPE_ERM>;
 	qcom,brake-pattern = <0x3 0x3 0x0 0x0>;
+	/* The motor is made for 2.0 V, a short push gets it up to speed */
+	qcom,overdrive-millivolt = <3596>;
+	qcom,overdrive-ms = <15>;
+	qcom,vmax-millivolt = <2000>;
 	qcom,wave-play-rate-us = <5263>;
 	qcom,wave-shape = <HAP_WAVE_SQUARE>;
 
