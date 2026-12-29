@@ -301,7 +301,9 @@ static int fuse_open(struct inode *inode, struct file *file)
 	if (!err) {
 		if (is_truncate)
 			truncate_pagecache(inode, 0);
-		else if (!(ff->open_flags & FOPEN_KEEP_CACHE) && !IS_DAX(inode))
+		else if ((!(ff->open_flags & FOPEN_KEEP_CACHE) ||
+			  fuse_passthrough_cache_stale(inode, ff)) &&
+			 !IS_DAX(inode))
 			invalidate_inode_pages2(inode->i_mapping);
 	}
 out_unlock:
@@ -1507,7 +1509,7 @@ static void fuse_dio_lock(struct kiocb *iocb, struct iov_iter *from,
 		 * have raced, so check it again.
 		 */
 		if (fuse_io_past_eof(iocb, from) ||
-		    fuse_inode_uncached_io_start(fi, NULL) != 0) {
+		    fuse_inode_uncached_io_start(fi) != 0) {
 			inode_unlock_shared(inode);
 			inode_lock(inode);
 			*exclusive = true;
@@ -2464,7 +2466,8 @@ static int fuse_file_mmap(struct file *file, struct vm_area_struct *vma)
 	 */
 	if (fuse_is_passthrough(ff))
 		return fuse_passthrough_mmap(file, vma);
-	else if (fuse_inode_backing(get_fuse_inode(inode)))
+	else if (fuse_inode_backing(get_fuse_inode(inode)) &&
+		 !fuse_passthrough_mixed_io(fc))
 		return -ENODEV;
 
 	/*
@@ -3242,6 +3245,7 @@ void fuse_init_file_inode(struct inode *inode, unsigned int flags)
 	INIT_LIST_HEAD(&fi->queued_writes);
 	fi->writectr = 0;
 	fi->iocachectr = 0;
+	fi->iopassctr = 0;
 	init_waitqueue_head(&fi->page_waitq);
 	init_waitqueue_head(&fi->direct_io_waitq);
 

@@ -196,6 +196,7 @@ static void fuse_evict_inode(struct inode *inode)
 
 	if (S_ISREG(inode->i_mode) && !fuse_is_bad(inode)) {
 		WARN_ON(fi->iocachectr != 0);
+		WARN_ON(fi->iopassctr != 0);
 		WARN_ON(!list_empty(&fi->write_files));
 		WARN_ON(!list_empty(&fi->queued_writes));
 	}
@@ -1489,15 +1490,17 @@ static void process_init_reply(struct fuse_args *args, int error)
 			 * max_stack_depth == 1, FUSE fs can be stacked as the
 			 * underlying fs of a stacked fs (e.g. overlayfs).
 			 *
-			 * Also don't allow the combination of FUSE_PASSTHROUGH
+			 * Also don't allow the combination of FUSE_PASSTHROUGH_V2
 			 * and FUSE_WRITEBACK_CACHE, current design doesn't handle
-			 * them together.
+			 * them together. With FUSE_PASSTHROUGH, passthrough io
+			 * flushes and invalidates the page cache.
 			 */
 			if (IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) && !fm->fc->is_virtiofs &&
 			    (flags & (FUSE_PASSTHROUGH | FUSE_PASSTHROUGH_V2)) &&
 			    arg->max_stack_depth > 0 &&
 			    arg->max_stack_depth <= FILESYSTEM_MAX_STACK_DEPTH &&
-			    !(flags & FUSE_WRITEBACK_CACHE))  {
+			    (!(flags & FUSE_WRITEBACK_CACHE) ||
+			     !(flags & FUSE_PASSTHROUGH_V2)))  {
 				fc->passthrough = 1;
 				fc->max_stack_depth = arg->max_stack_depth;
 				fm->sb->s_stack_depth = arg->max_stack_depth;
@@ -2245,6 +2248,29 @@ static void fuse_fs_cleanup(void)
 
 static struct kobject *fuse_kobj;
 
+#ifdef CONFIG_FUSE_PASSTHROUGH
+/* Android's MediaProvider uses passthrough only if this file is present */
+static ssize_t fuse_passthrough_show(struct kobject *kobj,
+				     struct kobj_attribute *attr, char *buf)
+{
+	return sysfs_emit(buf, "supported\n");
+}
+
+static struct kobj_attribute fuse_passthrough_attr = __ATTR_RO(fuse_passthrough);
+#endif
+
+static struct attribute *fuse_features[] = {
+#ifdef CONFIG_FUSE_PASSTHROUGH
+	&fuse_passthrough_attr.attr,
+#endif
+	NULL,
+};
+
+static const struct attribute_group fuse_features_group = {
+	.name = "features",
+	.attrs = fuse_features,
+};
+
 static int fuse_sysfs_init(void)
 {
 	int err;
@@ -2259,8 +2285,14 @@ static int fuse_sysfs_init(void)
 	if (err)
 		goto out_fuse_unregister;
 
+	err = sysfs_create_group(fuse_kobj, &fuse_features_group);
+	if (err)
+		goto out_remove_mount_point;
+
 	return 0;
 
+ out_remove_mount_point:
+	sysfs_remove_mount_point(fuse_kobj, "connections");
  out_fuse_unregister:
 	kobject_put(fuse_kobj);
  out_err:
@@ -2269,6 +2301,7 @@ static int fuse_sysfs_init(void)
 
 static void fuse_sysfs_cleanup(void)
 {
+	sysfs_remove_group(fuse_kobj, &fuse_features_group);
 	sysfs_remove_mount_point(fuse_kobj, "connections");
 	kobject_put(fuse_kobj);
 }

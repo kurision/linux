@@ -188,6 +188,9 @@ struct fuse_inode {
 			/** @iocachectr: Number of files/maps using page cache */
 			int iocachectr;
 
+			/** @iopassctr: Number of files in passthrough mode */
+			int iopassctr;
+
 			/** @page_waitq: Waitq for writepage completion */
 			wait_queue_head_t page_waitq;
 
@@ -338,8 +341,8 @@ struct fuse_file {
 	/** @poll_wait: Wait queue head for poll */
 	wait_queue_head_t poll_wait;
 
-	/** @iomode: Does file hold a fi->iocachectr refcount? */
-	enum { IOM_NONE, IOM_CACHED, IOM_UNCACHED } iomode;
+	/** @iomode: Does file hold a fi->iocachectr or iopassctr refcount? */
+	enum { IOM_NONE, IOM_CACHED, IOM_PASSTHROUGH } iomode;
 
 #ifdef CONFIG_FUSE_PASSTHROUGH
 	/** @passthrough: Reference to backing file in passthrough mode */
@@ -1326,8 +1329,7 @@ int fuse_fileattr_set(const struct mnt_idmap *idmap,
 
 /* iomode.c */
 bool fuse_file_cached_io_open(struct inode *inode, struct fuse_file *ff);
-int fuse_inode_uncached_io_start(struct fuse_inode *fi,
-				 struct fuse_backing *fb);
+int fuse_inode_uncached_io_start(struct fuse_inode *fi);
 void fuse_inode_uncached_io_end(struct fuse_inode *fi);
 
 int fuse_file_io_open(struct file *file, struct inode *inode);
@@ -1379,9 +1381,32 @@ static inline struct fuse_backing *fuse_inode_backing_set(struct fuse_inode *fi,
 int fuse_passthrough_open(struct file *file, struct fuse_backing *fb);
 void fuse_passthrough_release(struct fuse_file *ff, struct fuse_backing *fb);
 
+/*
+ * Android's MediaProvider opens the same file in passthrough mode for one app
+ * and through the page cache for another one, which may not see the location
+ * stored in a photo. Passthrough io keeps the page cache coherent, so this is
+ * allowed for servers which use the original passthrough interface.
+ */
+static inline bool fuse_passthrough_mixed_io(struct fuse_conn *fc)
+{
+	return fc->passthrough && !fc->backing_id_64;
+}
+
 static inline bool fuse_is_passthrough(struct fuse_file *ff)
 {
 	return IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) && (ff->open_flags & FOPEN_PASSTHROUGH);
+}
+
+/*
+ * Stores to a shared mapping of the backing file do not invalidate the page
+ * cache, so do not keep it for a cached open next to passthrough opens.
+ */
+static inline bool fuse_passthrough_cache_stale(struct inode *inode,
+						struct fuse_file *ff)
+{
+	return IS_ENABLED(CONFIG_FUSE_PASSTHROUGH) &&
+	       !fuse_is_passthrough(ff) &&
+	       fuse_inode_backing(get_fuse_inode(inode));
 }
 
 ssize_t fuse_passthrough_read_iter(struct kiocb *iocb, struct iov_iter *iter);

@@ -129,6 +129,20 @@ static const struct dax_holder_operations fuse_dax_holder_ops = {
 	.notify_failure		= fuse_dax_notify_failure,
 };
 
+/*
+ * CAP_SYS_ADMIN is required because the server can hide open files behind a
+ * backing ID. Android's server, MediaProvider, has no capabilities. There only
+ * vold can mount FUSE and SELinux limits who can use the device, so waive the
+ * check for the interface it uses if the mount is not from a user namespace.
+ */
+static bool fuse_backing_allowed(struct fuse_conn *fc)
+{
+	if (fuse_passthrough_mixed_io(fc) && fc->user_ns == &init_user_ns)
+		return true;
+
+	return fc->passthrough && capable(CAP_SYS_ADMIN);
+}
+
 static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb, struct file *file)
 {
 	struct inode *inode = file_inode(file);
@@ -141,7 +155,7 @@ static int fuse_backing_open_file(struct fuse_conn *fc, struct fuse_backing *fb,
 	switch (inode->i_mode & S_IFMT) {
 	case S_IFREG:
 		/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
-		if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
+		if (!fuse_backing_allowed(fc))
 			return -EPERM;
 
 		if (inode->i_sb->s_stack_depth >= fc->max_stack_depth)
@@ -268,7 +282,7 @@ int fuse_backing_close(struct fuse_conn *fc, int backing_id)
 
 	/* TODO: relax CAP_SYS_ADMIN once backing files are visible to lsof */
 	err = -EPERM;
-	if (!fc->passthrough || !capable(CAP_SYS_ADMIN))
+	if (!fuse_backing_allowed(fc))
 		goto out;
 
 	err = -EINVAL;
