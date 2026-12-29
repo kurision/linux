@@ -587,6 +587,10 @@
 	qcom,pm-qos-active-latency = <200>;
 };
 
+&sdhc_1 {
+	supports-cqe;
+};
+
 /* Only counts while something holds /dev/watchdog open. */
 &apss_wdt {
 	status = "okay";

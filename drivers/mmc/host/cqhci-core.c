@@ -248,6 +248,22 @@ static int cqhci_host_alloc_tdl(struct cqhci_host *cq_host)
 	return 0;
 }
 
+/*
+ * Controllers with CQHCI_QUIRK_REGS_AFTER_ENABLE drop writes to TDLBA, TDLBAU
+ * and SSC2 while CQHCI_ENABLE is clear: write them again after every enable.
+ */
+static void cqhci_regs_after_enable(struct cqhci_host *cq_host)
+{
+	if (!(cq_host->quirks & CQHCI_QUIRK_REGS_AFTER_ENABLE))
+		return;
+
+	cqhci_writel(cq_host, lower_32_bits(cq_host->desc_dma_base),
+		     CQHCI_TDLBA);
+	cqhci_writel(cq_host, upper_32_bits(cq_host->desc_dma_base),
+		     CQHCI_TDLBAU);
+	cqhci_writel(cq_host, cq_host->rca, CQHCI_SSC2);
+}
+
 static void __cqhci_enable(struct cqhci_host *cq_host)
 {
 	struct mmc_host *mmc = cq_host->mmc;
@@ -286,6 +302,8 @@ static void __cqhci_enable(struct cqhci_host *cq_host)
 	cqcfg |= CQHCI_ENABLE;
 
 	cqhci_writel(cq_host, cqcfg, CQHCI_CFG);
+
+	cqhci_regs_after_enable(cq_host);
 
 	if (cqhci_halted(cq_host))
 		cqhci_writel(cq_host, 0, CQHCI_CTL);
@@ -819,6 +837,37 @@ static void cqhci_finish_mrq(struct mmc_host *mmc, unsigned int tag)
 	mmc_cqe_request_done(mmc, mrq);
 }
 
+/*
+ * Controllers with CQHCI_QUIRK_HALT_ON_ERROR go on issuing the queued tasks as
+ * soon as the error is acknowledged, although the card is in an error state:
+ * halt them first. Recovery finds the queue halted and starts it again. Without
+ * a task there is no recovery, so do not halt then. A recovery that was only
+ * requested, after a timeout, has not halted the queue yet: look at the register.
+ */
+static void cqhci_halt_on_error(struct mmc_host *mmc)
+{
+	struct cqhci_host *cq_host = mmc->cqe_private;
+	u32 ctl, cfg;
+
+	if (!(cq_host->quirks & CQHCI_QUIRK_HALT_ON_ERROR))
+		return;
+
+	spin_lock(&cq_host->lock);
+	if (cq_host->qcnt && !cqhci_halted(cq_host)) {
+		ctl = cqhci_readl(cq_host, CQHCI_CTL);
+		cqhci_writel(cq_host, ctl | CQHCI_HALT, CQHCI_CTL);
+		if (readx_poll_timeout_atomic(cqhci_read_ctl, cq_host, ctl,
+					      ctl & CQHCI_HALT, 5, 500)) {
+			pr_err("%s: cqhci: no halt after an error, disabling\n",
+			       mmc_hostname(mmc));
+			/* cqhci_recovery_finish() enables it again */
+			cfg = cqhci_readl(cq_host, CQHCI_CFG);
+			cqhci_writel(cq_host, cfg & ~CQHCI_ENABLE, CQHCI_CFG);
+		}
+	}
+	spin_unlock(&cq_host->lock);
+}
+
 irqreturn_t cqhci_irq(struct mmc_host *mmc, int cmd_error, int data_error)
 {
 	u32 status;
@@ -826,6 +875,9 @@ irqreturn_t cqhci_irq(struct mmc_host *mmc, int cmd_error, int data_error)
 	struct cqhci_host *cq_host = mmc->cqe_private;
 
 	status = cqhci_readl(cq_host, CQHCI_IS);
+	if ((status & (CQHCI_IS_RED | CQHCI_IS_GCE | CQHCI_IS_ICCE)) ||
+	    cmd_error || data_error)
+		cqhci_halt_on_error(mmc);
 	cqhci_writel(cq_host, status, CQHCI_IS);
 
 	pr_debug("%s: cqhci: IRQ status: 0x%08x\n", mmc_hostname(mmc), status);
@@ -1096,6 +1148,8 @@ static void cqhci_recovery_finish(struct mmc_host *mmc)
 	cqcfg = cqhci_readl(cq_host, CQHCI_CFG);
 	cqcfg |= CQHCI_ENABLE;
 	cqhci_writel(cq_host, cqcfg, CQHCI_CFG);
+
+	cqhci_regs_after_enable(cq_host);
 
 	cqhci_halt(mmc, CQHCI_FINISH_HALT_TIMEOUT);
 

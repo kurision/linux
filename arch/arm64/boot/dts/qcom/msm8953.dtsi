@@ -2325,8 +2325,9 @@
 		sdhc_1: mmc@7824900 {
 			compatible = "qcom,msm8953-sdhci", "qcom,sdhci-msm-v4";
 
-			reg = <0x07824900 0x500>, <0x07824000 0x800>;
-			reg-names = "hc", "core";
+			reg = <0x07824900 0x500>, <0x07824000 0x800>,
+			      <0x07824e00 0x200>;
+			reg-names = "hc", "core", "cqhci";
 
 			interrupts = <GIC_SPI 123 IRQ_TYPE_LEVEL_HIGH>,
 				     <GIC_SPI 138 IRQ_TYPE_LEVEL_HIGH>;

@@ -272,6 +272,7 @@ struct sdhci_msm_variant_ops {
  */
 struct sdhci_msm_variant_info {
 	bool mci_removed;
+	bool cqe_sdcc_v4;
 	bool restore_dll_config;
 	const struct sdhci_msm_variant_ops *var_ops;
 	const struct sdhci_msm_offset *offset;
@@ -301,6 +302,7 @@ struct sdhci_msm_host {
 	bool pwr_irq_flag;
 	u32 caps_0;
 	bool mci_removed;
+	bool cqe_sdcc_v4;	/* msm8953 SDCC v4 CQE quirks */
 	bool restore_dll_config;
 	const struct sdhci_msm_variant_ops *var_ops;
 	const struct sdhci_msm_offset *offset;
@@ -2197,6 +2199,15 @@ static void sdhci_msm_cqe_enable(struct mmc_host *mmc)
 
 	sdhci_cqe_enable(mmc);
 	sdhci_msm_ice_enable(msm_host);
+
+	/*
+	 * SDCC v4: poll the card's queue status with the shortest idle timer
+	 * (block counter 7, idle timer 1), the value the downstream driver
+	 * used. The reset value (idle timer 0x1000) adds latency to every
+	 * request at queue depth 1.
+	 */
+	if (msm_host->cqe_sdcc_v4)
+		cqhci_writel(mmc->cqe_private, 0x70001, CQHCI_SSC1);
 }
 
 static void sdhci_msm_cqe_disable(struct mmc_host *mmc, bool recovery)
@@ -2247,6 +2258,19 @@ static void sdhci_msm_set_timeout(struct sdhci_host *host, struct mmc_command *c
 		host->data_timeout = 22LL * NSEC_PER_SEC;
 }
 
+static void sdhci_msm_reset(struct sdhci_host *host, u8 mask)
+{
+	sdhci_and_cqhci_reset(host, mask);
+
+	/*
+	 * A full reset switches CQE off, and until it is enabled again the
+	 * controller expects 12-byte descriptors, see sdhci_msm_cqe_add_host().
+	 */
+	if ((mask & SDHCI_RESET_ALL) && (host->mmc->caps2 & MMC_CAP2_CQE) &&
+	    (host->flags & SDHCI_USE_64_BIT_DMA))
+		host->desc_sz = 12;
+}
+
 static const struct cqhci_host_ops sdhci_msm_cqhci_ops = {
 	.enable		= sdhci_msm_cqe_enable,
 	.disable	= sdhci_msm_cqe_disable,
@@ -2267,10 +2291,11 @@ static int sdhci_msm_cqe_add_host(struct sdhci_host *host,
 
 	/*
 	 * When CQE is halted, SDHC operates only on 16byte ADMA descriptors.
-	 * So ensure ADMA table is allocated for 16byte descriptors.
+	 * So ensure ADMA table is allocated for 16byte descriptors. The
+	 * capabilities are not read yet; sdhci_setup_host() replaces this
+	 * value when it uses 32-bit DMA.
 	 */
-	if (host->caps & SDHCI_CAN_64BIT)
-		host->alloc_desc_sz = 16;
+	host->alloc_desc_sz = 16;
 
 	ret = sdhci_setup_host(host);
 	if (ret)
@@ -2283,8 +2308,19 @@ static int sdhci_msm_cqe_add_host(struct sdhci_host *host,
 		goto cleanup;
 	}
 
-	msm_host->mmc->caps2 |= MMC_CAP2_CQE | MMC_CAP2_CQE_DCMD;
+	msm_host->mmc->caps2 |= MMC_CAP2_CQE;
+	/*
+	 * SDCC v4 on msm8953: the CQE register block is only 0x200 long
+	 * and has no VENDOR_CFG1 at 0xA00. Its vendor config register sits at
+	 * 0x100 and needs a status trigger after every direct command (DCMD), so
+	 * leave DCMD off there: flushes then go through a halt instead.
+	 */
+	if (!msm_host->cqe_sdcc_v4)
+		msm_host->mmc->caps2 |= MMC_CAP2_CQE_DCMD;
 	cq_host->ops = &sdhci_msm_cqhci_ops;
+	if (msm_host->cqe_sdcc_v4)
+		cq_host->quirks |= CQHCI_QUIRK_REGS_AFTER_ENABLE |
+				   CQHCI_QUIRK_HALT_ON_ERROR;
 
 	dma64 = host->flags & SDHCI_USE_64_BIT_DMA;
 
@@ -2299,10 +2335,12 @@ static int sdhci_msm_cqe_add_host(struct sdhci_host *host,
 		goto cleanup;
 	}
 
-	/* Disable cqe reset due to cqe enable signal */
-	cqcfg = cqhci_readl(cq_host, CQHCI_VENDOR_CFG1);
-	cqcfg |= CQHCI_VENDOR_DIS_RST_ON_CQ_EN;
-	cqhci_writel(cq_host, cqcfg, CQHCI_VENDOR_CFG1);
+	/* Disable cqe reset due to cqe enable signal (not on msm8953, see above) */
+	if (!msm_host->cqe_sdcc_v4) {
+		cqcfg = cqhci_readl(cq_host, CQHCI_VENDOR_CFG1);
+		cqcfg |= CQHCI_VENDOR_DIS_RST_ON_CQ_EN;
+		cqhci_writel(cq_host, cqcfg, CQHCI_VENDOR_CFG1);
+	}
 
 	/*
 	 * SDHC expects 12byte ADMA descriptors till CQE is enabled.
@@ -2553,6 +2591,13 @@ static const struct sdhci_msm_variant_info sdhci_msm_mci_var = {
 	.offset = &sdhci_msm_mci_offset,
 };
 
+/* msm8953: SDCC v4 with a CQE block (verified on the ThinkSmart View) */
+static const struct sdhci_msm_variant_info sdhci_msm8953_var = {
+	.cqe_sdcc_v4 = true,
+	.var_ops = &mci_var_ops,
+	.offset = &sdhci_msm_mci_offset,
+};
+
 static const struct sdhci_msm_variant_info sdhci_msm_v5_var = {
 	.mci_removed = true,
 	.var_ops = &v5_var_ops,
@@ -2573,6 +2618,7 @@ static const struct of_device_id sdhci_msm_dt_match[] = {
 	 */
 	{.compatible = "qcom,sdhci-msm-v4", .data = &sdhci_msm_mci_var},
 	{.compatible = "qcom,sdhci-msm-v5", .data = &sdhci_msm_v5_var},
+	{.compatible = "qcom,msm8953-sdhci", .data = &sdhci_msm8953_var},
 	{.compatible = "qcom,sdm670-sdhci", .data = &sdm845_sdhci_var},
 	{.compatible = "qcom,sdm845-sdhci", .data = &sdm845_sdhci_var},
 	{.compatible = "qcom,sc7180-sdhci", .data = &sdm845_sdhci_var},
@@ -2582,7 +2628,7 @@ static const struct of_device_id sdhci_msm_dt_match[] = {
 MODULE_DEVICE_TABLE(of, sdhci_msm_dt_match);
 
 static const struct sdhci_ops sdhci_msm_ops = {
-	.reset = sdhci_and_cqhci_reset,
+	.reset = sdhci_msm_reset,
 	.set_clock = sdhci_msm_set_clock,
 	.get_min_clock = sdhci_msm_get_min_clock,
 	.get_max_clock = sdhci_msm_get_max_clock,
@@ -2696,6 +2742,7 @@ static int sdhci_msm_probe(struct platform_device *pdev)
 	var_info = of_device_get_match_data(&pdev->dev);
 
 	msm_host->mci_removed = var_info->mci_removed;
+	msm_host->cqe_sdcc_v4 = var_info->cqe_sdcc_v4;
 	msm_host->restore_dll_config = var_info->restore_dll_config;
 	msm_host->var_ops = var_info->var_ops;
 	msm_host->offset = var_info->offset;

@@ -240,6 +240,10 @@ struct cqhci_host {
 
 	u32 quirks;
 #define CQHCI_QUIRK_SHORT_TXFR_DESC_SZ	0x1
+/* TDLBA/TDLBAU/SSC2 only take writes while CQE is enabled (Qualcomm SDCC v4) */
+#define CQHCI_QUIRK_REGS_AFTER_ENABLE	0x2
+/* Halt before the error interrupt is acknowledged (Qualcomm SDCC v4) */
+#define CQHCI_QUIRK_HALT_ON_ERROR	0x4
 
 	bool enabled;
 	bool halted;
