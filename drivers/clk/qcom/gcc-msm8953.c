@@ -421,8 +421,33 @@ static struct clk_rcg2 blsp2_qup4_i2c_apps_clk_src = {
 	}
 };
 
+/*
+ * For an infrared LED on the data line: 18 clocks per period of a carrier of
+ * 30 to 60 kHz. Requests round up, and remote controls use odd values too, so
+ * the steps are small.
+ */
+#define F_IR(k) F((k) * 8000, P_XO, 10, (k), 240)
+
 static const struct freq_tbl ftbl_blsp_spi_apps_clk_src[] = {
+	F_IR(64), F_IR(65), F_IR(66), F_IR(67),
+	F_IR(68), F_IR(69), F_IR(70), F_IR(71),
+	F_IR(72), F_IR(73), F_IR(74), F_IR(75),
+	F_IR(76), F_IR(77), F_IR(78), F_IR(79),
+	F_IR(80), F_IR(81), F_IR(82), F_IR(83),
+	F_IR(84), F_IR(85), F_IR(86), F_IR(87),
+	F_IR(88), F_IR(89), F_IR(90), F_IR(91),
+	F_IR(92), F_IR(93), F_IR(94), F_IR(95),
+	F_IR(96), F_IR(97), F_IR(98), F_IR(99),
+	F_IR(100), F_IR(101), F_IR(102), F_IR(103),
+	F_IR(104), F_IR(105), F_IR(106), F_IR(107),
+	F_IR(108), F_IR(109), F_IR(110), F_IR(111),
+	F_IR(112), F_IR(113), F_IR(114), F_IR(115),
+	F_IR(116), F_IR(117), F_IR(118), F_IR(119),
 	F(960000, P_XO, 10, 1, 2),
+	F_IR(121), F_IR(122), F_IR(123), F_IR(124),
+	F_IR(125), F_IR(126), F_IR(127), F_IR(128),
+	F_IR(129), F_IR(130), F_IR(131), F_IR(132),
+	F_IR(133), F_IR(134), F_IR(135), F_IR(136),
 	F(4800000, P_XO, 4, 0, 0),
 	F(9600000, P_XO, 2, 0, 0),
 	F(12500000, P_GPLL0_DIV2, 16, 1, 2),
