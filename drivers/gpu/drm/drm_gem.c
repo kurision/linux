@@ -88,7 +88,10 @@
 #ifdef CONFIG_TRANSPARENT_HUGEPAGE
 static void drm_gem_huge_mnt_free(struct drm_device *dev, void *data)
 {
-	kern_unmount(dev->huge_mnt);
+	struct vfsmount *mnt = data;
+
+	dev->huge_mnt = NULL;
+	kern_unmount(mnt);
 }
 
 /**
@@ -113,6 +116,7 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
 {
 	struct file_system_type *type;
 	struct fs_context *fc;
+	struct vfsmount *mnt;
 	int ret;
 
 	if (unlikely(drm_gem_get_huge_mnt(dev)))
@@ -125,16 +129,33 @@ int drm_gem_huge_mnt_create(struct drm_device *dev, const char *value)
 	if (IS_ERR(fc))
 		return PTR_ERR(fc);
 	ret = vfs_parse_fs_string(fc, "source", "tmpfs");
-	if (unlikely(ret))
-		return -ENOPARAM;
+	if (unlikely(ret)) {
+		ret = -ENOPARAM;
+		goto out_fc;
+	}
 	ret = vfs_parse_fs_string(fc, "huge", value);
-	if (unlikely(ret))
-		return -ENOPARAM;
+	if (unlikely(ret)) {
+		ret = -ENOPARAM;
+		goto out_fc;
+	}
 
-	dev->huge_mnt = fc_mount_longterm(fc);
+	mnt = fc_mount_longterm(fc);
+	if (IS_ERR(mnt)) {
+		ret = PTR_ERR(mnt);
+		goto out_fc;
+	}
+
+	/*
+	 * Publish the mount only once its release action is registered: if
+	 * that fails, drmm_add_action_or_reset() has already unmounted it, and
+	 * GEM objects keep using the default shmem mount.
+	 */
+	ret = drmm_add_action_or_reset(dev, drm_gem_huge_mnt_free, mnt);
+	if (!ret)
+		dev->huge_mnt = mnt;
+out_fc:
 	put_fs_context(fc);
-
-	return drmm_add_action_or_reset(dev, drm_gem_huge_mnt_free, NULL);
+	return ret;
 }
 EXPORT_SYMBOL_GPL(drm_gem_huge_mnt_create);
 #endif
