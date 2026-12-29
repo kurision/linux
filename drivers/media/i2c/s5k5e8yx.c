@@ -68,11 +68,15 @@ struct s5k5e8yx_reg_list {
 	unsigned int num_regs;
 };
 
+/* Frame rates offered, where a mode allows them */
+static const u32 s5k5e8yx_frame_rates[] = { 60, 30, 25, 24 };
+
 struct s5k5e8yx_mode {
 	u32 width;				/* Frame width in pixels */
 	u32 height;				/* Frame height in pixels */
 	u32 hts;				/* Horizontal timing size */
 	u32 vts;				/* Default vertical timing size */
+	u32 max_fps;				/* Highest frame rate */
 	u32 exposure;				/* Default exposure value */
 	struct s5k5e8yx_reg_list reg_list;	/* Sensor register setting */
 };
@@ -268,6 +272,7 @@ static const struct s5k5e8yx_mode s5k5e8yx_supported_modes[] = {
 		.height = 1944,
 		.vts = 1968,
 		.hts = 2856,
+		.max_fps = 30,
 		.exposure = 990,
 		.reg_list = {
 			.regs = s5k5e8yx_2592x1944_30fps_mode,
@@ -279,6 +284,7 @@ static const struct s5k5e8yx_mode s5k5e8yx_supported_modes[] = {
 		.height = 980,
 		.vts = 1009,
 		.hts = 2784,
+		.max_fps = 60,
 		.exposure = 990,
 		.reg_list = {
 			.regs = s5k5e8yx_1304x980_60fps_mode,
@@ -574,6 +580,82 @@ static int s5k5e8yx_enum_mbus_code(struct v4l2_subdev *sd,
 	return 0;
 }
 
+static int s5k5e8yx_enum_frame_interval(struct v4l2_subdev *sd,
+					struct v4l2_subdev_state *sd_state,
+					struct v4l2_subdev_frame_interval_enum *fie)
+{
+	const struct s5k5e8yx_mode *mode = NULL;
+	unsigned int i, index = fie->index;
+
+	for (i = 0; i < ARRAY_SIZE(s5k5e8yx_supported_modes); i++)
+		if (s5k5e8yx_supported_modes[i].width == fie->width &&
+		    s5k5e8yx_supported_modes[i].height == fie->height)
+			mode = &s5k5e8yx_supported_modes[i];
+	if (!mode)
+		return -EINVAL;
+
+	for (i = 0; i < ARRAY_SIZE(s5k5e8yx_frame_rates); i++) {
+		if (s5k5e8yx_frame_rates[i] > mode->max_fps)
+			continue;
+		if (index--)
+			continue;
+		fie->interval.numerator = 1;
+		fie->interval.denominator = s5k5e8yx_frame_rates[i];
+		return 0;
+	}
+
+	return -EINVAL;
+}
+
+static int s5k5e8yx_get_frame_interval(struct v4l2_subdev *sd,
+				       struct v4l2_subdev_state *sd_state,
+				       struct v4l2_subdev_frame_interval *fi)
+{
+	const struct s5k5e8yx *s5k5e8yx = to_s5k5e8yx(sd);
+	const struct s5k5e8yx_mode *mode = s5k5e8yx->mode;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	fi->interval.numerator = mode->hts *
+				 (mode->height + s5k5e8yx->vblank->val);
+	fi->interval.denominator =
+		s5k5e8yx_freq_to_pixel_rate(s5k5e8yx_link_freq_menu[0]);
+
+	return 0;
+}
+
+/* Rates up to the one of the mode, by the vertical blanking */
+static int s5k5e8yx_set_frame_interval(struct v4l2_subdev *sd,
+				       struct v4l2_subdev_state *sd_state,
+				       struct v4l2_subdev_frame_interval *fi)
+{
+	struct s5k5e8yx *s5k5e8yx = to_s5k5e8yx(sd);
+	const struct s5k5e8yx_mode *mode = s5k5e8yx->mode;
+	u32 fps = mode->max_fps, pixel_rate, vts;
+	int ret;
+
+	if (fi->which != V4L2_SUBDEV_FORMAT_ACTIVE)
+		return -EINVAL;
+
+	if (fi->interval.numerator && fi->interval.denominator)
+		fps = clamp(DIV_ROUND_CLOSEST(fi->interval.denominator,
+					      fi->interval.numerator),
+			    s5k5e8yx_frame_rates[ARRAY_SIZE(s5k5e8yx_frame_rates) - 1],
+			    mode->max_fps);
+
+	pixel_rate = s5k5e8yx_freq_to_pixel_rate(s5k5e8yx_link_freq_menu[0]);
+	vts = max(mode->vts, DIV_ROUND_UP(pixel_rate, mode->hts * fps));
+	ret = __v4l2_ctrl_s_ctrl(s5k5e8yx->vblank, vts - mode->height);
+	if (ret)
+		return ret;
+
+	fi->interval.numerator = 1;
+	fi->interval.denominator = fps;
+
+	return 0;
+}
+
 static int s5k5e8yx_enum_frame_size(struct v4l2_subdev *sd,
 				    struct v4l2_subdev_state *sd_state,
 				    struct v4l2_subdev_frame_size_enum *fse)
@@ -647,6 +729,9 @@ static const struct v4l2_subdev_pad_ops s5k5e8yx_pad_ops = {
 	.get_selection = s5k5e8yx_get_selection,
 	.enum_mbus_code = s5k5e8yx_enum_mbus_code,
 	.enum_frame_size = s5k5e8yx_enum_frame_size,
+	.enum_frame_interval = s5k5e8yx_enum_frame_interval,
+	.get_frame_interval = s5k5e8yx_get_frame_interval,
+	.set_frame_interval = s5k5e8yx_set_frame_interval,
 	.enable_streams = s5k5e8yx_enable_streams,
 	.disable_streams = s5k5e8yx_disable_streams,
 };
