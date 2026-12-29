@@ -11,12 +11,16 @@
 #include <linux/reboot.h>
 #include <linux/reboot-mode.h>
 #include <linux/regmap.h>
+#include <linux/regulator/driver.h>
+#include <linux/regulator/machine.h>
 #include <linux/spmi.h>
 
 #define PON_SOFT_RB_SPARE		0x8f
 
 #define GEN1_REASON_SHIFT		2
 #define GEN2_REASON_SHIFT		1
+
+#define PMI8950_PON_FLASH_ENABLE	0x8c
 
 #define NO_REASON_SHIFT			0
 
@@ -43,6 +47,45 @@ static int qcom_pon_reboot_mode_write(struct reboot_mode_driver *reboot,
 
 	return ret;
 }
+
+#if IS_ENABLED(CONFIG_REGULATOR)
+static const struct regulator_ops qcom_pon_flash_regulator_ops = {
+	.enable = regulator_enable_regmap,
+	.disable = regulator_disable_regmap,
+	.is_enabled = regulator_is_enabled_regmap,
+};
+
+static const struct regulator_desc qcom_pon_flash_regulator_desc = {
+	.name = "pmi8950-flash-enable",
+	.type = REGULATOR_VOLTAGE,
+	.owner = THIS_MODULE,
+	.ops = &qcom_pon_flash_regulator_ops,
+	.enable_reg = PMI8950_PON_FLASH_ENABLE,
+	.enable_mask = BIT(1),
+};
+
+static int qcom_pon_register_flash_regulator(struct qcom_pon *pon)
+{
+	static const struct regulator_init_data init = {
+		.constraints.valid_ops_mask = REGULATOR_CHANGE_STATUS,
+	};
+	struct regulator_config config = {
+		.dev = pon->dev,
+		.init_data = &init,
+		.of_node = pon->dev->of_node,
+		.regmap = pon->regmap,
+	};
+
+	return PTR_ERR_OR_ZERO(devm_regulator_register(pon->dev,
+						       &qcom_pon_flash_regulator_desc,
+						       &config));
+}
+#else
+static int qcom_pon_register_flash_regulator(struct qcom_pon *pon)
+{
+	return -EOPNOTSUPP;
+}
+#endif
 
 static int qcom_pon_probe(struct platform_device *pdev)
 {
@@ -81,12 +124,22 @@ static int qcom_pon_probe(struct platform_device *pdev)
 	if (IS_ERR(pon->regmap))
 		return PTR_ERR(pon->regmap);
 
+	if (of_device_is_compatible(dev->of_node, "qcom,pmi8950-flash-pon"))
+		return qcom_pon_register_flash_regulator(pon);
+
 	reason_shift = (long)of_device_get_match_data(&pdev->dev);
 
 	if (reason_shift != NO_REASON_SHIFT) {
 		pon->reboot_mode.dev = &pdev->dev;
 		pon->reason_shift = reason_shift;
 		pon->reboot_mode.write = qcom_pon_reboot_mode_write;
+
+		/*
+		 * The mode is for one start only. A boot loader that does not
+		 * clear it leaves it there for the next start.
+		 */
+		qcom_pon_reboot_mode_write(&pon->reboot_mode, 0);
+
 		error = devm_reboot_mode_register(&pdev->dev, &pon->reboot_mode);
 		if (error) {
 			dev_err(&pdev->dev, "can't register reboot mode\n");
@@ -105,6 +158,7 @@ static const struct of_device_id qcom_pon_id_table[] = {
 	{ .compatible = "qcom,pms405-pon", .data = (void *)GEN1_REASON_SHIFT },
 	{ .compatible = "qcom,pm8998-pon", .data = (void *)GEN2_REASON_SHIFT },
 	{ .compatible = "qcom,pmk8350-pon", .data = (void *)GEN2_REASON_SHIFT },
+	{ .compatible = "qcom,pmi8950-flash-pon" },
 	{ }
 };
 MODULE_DEVICE_TABLE(of, qcom_pon_id_table);
