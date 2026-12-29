@@ -88,6 +88,7 @@ struct dwc3_qcom {
 };
 
 #define to_dwc3_qcom(d) container_of((d), struct dwc3_qcom, dwc)
+static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom);
 
 static inline void dwc3_qcom_setbits(void __iomem *base, u32 offset, u32 val)
 {
@@ -395,6 +396,10 @@ static int dwc3_qcom_resume(struct dwc3_qcom *qcom, bool wakeup)
 				  PWR_EVNT_LPM_IN_L2_MASK | PWR_EVNT_LPM_OUT_L2_MASK);
 	}
 
+	dwc3_qcom_select_pipe_clk(qcom);
+
+	dwc3_qcom_vbus_override_enable(qcom, qcom->current_role == USB_ROLE_DEVICE);
+
 	qcom->is_suspended = false;
 
 	return 0;
@@ -419,8 +424,11 @@ static irqreturn_t qcom_dwc3_resume_irq(int irq, void *data)
 	return IRQ_HANDLED;
 }
 
-static void dwc3_qcom_select_utmi_clk(struct dwc3_qcom *qcom)
+static void dwc3_qcom_select_pipe_clk(struct dwc3_qcom *qcom)
 {
+	if (!device_property_read_bool(qcom->dev, "qcom,select-utmi-as-pipe-clk"))
+		return;
+
 	/* Configure dwc3 to use UTMI clock as PIPE clock not present */
 	dwc3_qcom_setbits(qcom->qscratch_base, QSCRATCH_GENERAL_CFG,
 			  PIPE_UTMI_CLK_DIS);
@@ -579,8 +587,8 @@ static void dwc3_qcom_set_role_notifier(struct dwc3 *dwc, enum usb_role next_rol
 	pm_runtime_put_sync(qcom->dev);
 
 	/*
-	 * Current role changes via usb_role_switch_set_role callback protected
-	 * internally by mutex lock.
+	 * Role notifications run in the freezable role worker, serialized by
+	 * the DWC3 controller mutex and never during system sleep.
 	 */
 	qcom->current_role = next_role;
 }
@@ -615,7 +623,6 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	struct resource		res;
 	struct resource		*r;
 	int			ret;
-	bool			ignore_pipe_clk;
 	bool			wakeup_source;
 
 	qcom = devm_kzalloc_obj(&pdev->dev, *qcom);
@@ -634,6 +641,13 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	if (ret < 0)
 		return dev_err_probe(dev, ret, "failed to get clocks\n");
 	qcom->num_clocks = ret;
+
+	/* Bulk disable runs backwards. Keep iface on until core has stopped. */
+	if (of_device_is_compatible(dev->of_node, "qcom,msm8953-dwc3") &&
+	    qcom->num_clocks > 2 &&
+	    of_property_match_string(dev->of_node, "clock-names", "core") == 1 &&
+	    of_property_match_string(dev->of_node, "clock-names", "iface") == 2)
+		swap(qcom->clks[1], qcom->clks[2]);
 
 	ret = reset_control_assert(qcom->resets);
 	if (ret) {
@@ -678,10 +692,7 @@ static int dwc3_qcom_probe(struct platform_device *pdev)
 	 * Disable pipe_clk requirement if specified. Used when dwc3
 	 * operates without SSPHY and only HS/FS/LS modes are supported.
 	 */
-	ignore_pipe_clk = device_property_read_bool(dev,
-				"qcom,select-utmi-as-pipe-clk");
-	if (ignore_pipe_clk)
-		dwc3_qcom_select_utmi_clk(qcom);
+	dwc3_qcom_select_pipe_clk(qcom);
 
 	qcom->mode = usb_get_dr_mode(dev);
 
