@@ -12,7 +12,7 @@
 #include "camss-vfe-gen1.h"
 
 /* Max number of frame drop updates per frame */
-#define VFE_FRAME_DROP_UPDATES 2
+#define VFE_FRAME_DROP_UPDATES 3
 #define VFE_NEXT_SOF_MS 500
 
 int vfe_gen1_halt(struct vfe_device *vfe)
@@ -152,10 +152,16 @@ static void vfe_output_frame_drop(struct vfe_device *vfe,
 	u8 drop_period;
 	unsigned int i;
 
-	/* We need to toggle update period to be valid on next frame */
+	/*
+	 * The hardware restarts the pattern only when the period it latches at
+	 * the start of a frame differs from the last one. When an interrupt is
+	 * handled late there are two updates between two frames, so the period
+	 * has to differ from the last two: else the pattern runs on and the
+	 * rest of it, about 30 frames, is dropped.
+	 */
 	output->drop_update_idx++;
 	output->drop_update_idx %= VFE_FRAME_DROP_UPDATES;
-	drop_period = VFE_FRAME_DROP_VAL + output->drop_update_idx;
+	drop_period = VFE_FRAME_DROP_VAL - 1 + output->drop_update_idx;
 
 	for (i = 0; i < output->wm_num; i++) {
 		vfe->ops_gen1->wm_set_framedrop_period(vfe, output->wm_idx[i], drop_period);

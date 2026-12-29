@@ -877,8 +877,15 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 	if (!vfe->genpd)
 		return;
 
+	/*
+	 * ISPIF powers the VFE domains around its reset, also while the VFE is
+	 * in use: only forget the link when its last user is gone.
+	 */
+	mutex_lock(&vfe->genpd_lock);
 	device_link_del(vfe->genpd_link);
-	vfe->genpd_link = NULL;
+	if (--vfe->genpd_users == 0)
+		vfe->genpd_link = NULL;
+	mutex_unlock(&vfe->genpd_lock);
 }
 
 /*
@@ -888,18 +895,24 @@ void vfe_pm_domain_off(struct vfe_device *vfe)
 int vfe_pm_domain_on(struct vfe_device *vfe)
 {
 	struct camss *camss = vfe->camss;
+	struct device_link *link;
 
 	if (!vfe->genpd)
 		return 0;
 
-	vfe->genpd_link = device_link_add(camss->dev, vfe->genpd,
-					  DL_FLAG_STATELESS |
-					  DL_FLAG_PM_RUNTIME |
-					  DL_FLAG_RPM_ACTIVE);
-	if (!vfe->genpd_link)
-		return -EINVAL;
+	mutex_lock(&vfe->genpd_lock);
+	/* The same link, with another reference, when there is one already */
+	link = device_link_add(camss->dev, vfe->genpd,
+			       DL_FLAG_STATELESS |
+			       DL_FLAG_PM_RUNTIME |
+			       DL_FLAG_RPM_ACTIVE);
+	if (link) {
+		vfe->genpd_link = link;
+		vfe->genpd_users++;
+	}
+	mutex_unlock(&vfe->genpd_lock);
 
-	return 0;
+	return link ? 0 : -EINVAL;
 }
 
 static int vfe_match_clock_names(struct vfe_device *vfe,
@@ -1795,6 +1808,7 @@ int msm_vfe_subdev_init(struct camss *camss, struct vfe_device *vfe,
 
 	vfe->res = &res->vfe;
 	vfe->res->hw_ops->subdev_init(dev, vfe);
+	mutex_init(&vfe->genpd_lock);
 
 	/* Power domain */
 

@@ -169,6 +169,9 @@ struct vfe_device {
 	struct camss_video_ops video_ops;
 	struct device *genpd;
 	struct device_link *genpd_link;
+	/* Protects genpd_link and genpd_users */
+	struct mutex genpd_lock;
+	int genpd_users;
 };
 
 struct camss_subdev_resources;
