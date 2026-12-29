@@ -48,10 +48,11 @@
 /* 0x80 is 1x */
 #define OV12A10_REG_AGAIN		CCI_REG16(0x3508)
 #define OV13880_REG_AGAIN		CCI_REG16(0x350a)
+/* 1x to 15.5x; the OV13880 takes sixteenths and wraps above its maximum */
 #define OV12A10_AGAIN_MIN		0x080
 #define OV12A10_AGAIN_MAX		0x7c0
-#define OV12A10_AGAIN_STEP		1
-#define OV12A10_AGAIN_DEFAULT		0x080
+#define OV13880_AGAIN_MIN		0x010
+#define OV13880_AGAIN_MAX		0x0f8
 
 #define OV12A10_REG_VTS			CCI_REG16(0x380e)
 #define OV12A10_VTS_MAX			0x7fff
@@ -99,6 +100,9 @@ struct ov12a10_chip {
 	unsigned int num_modes;
 	unsigned int exposure_shift;
 	u32 gain_reg;
+	/* Analogue gain of 1x, and the largest one */
+	u32 gain_min;
+	u32 gain_max;
 };
 
 struct ov12a10 {
@@ -2687,6 +2691,8 @@ static const struct ov12a10_chip ov12a10_chip = {
 	.num_modes = ARRAY_SIZE(ov12a10_supported_modes),
 	.exposure_shift = 4,
 	.gain_reg = OV12A10_REG_AGAIN,
+	.gain_min = OV12A10_AGAIN_MIN,
+	.gain_max = OV12A10_AGAIN_MAX,
 };
 
 static const struct ov12a10_chip ov13880_chip = {
@@ -2697,6 +2703,8 @@ static const struct ov12a10_chip ov13880_chip = {
 	.num_modes = ARRAY_SIZE(ov13880_supported_modes),
 	.exposure_shift = 0,
 	.gain_reg = OV13880_REG_AGAIN,
+	.gain_min = OV13880_AGAIN_MIN,
+	.gain_max = OV13880_AGAIN_MAX,
 };
 
 static int ov12a10_set_ctrl(struct v4l2_ctrl *ctrl)
@@ -2794,8 +2802,8 @@ static int ov12a10_init_controls(struct ov12a10 *ov12a10)
 					     vblank);
 
 	v4l2_ctrl_new_std(ctrl_hdlr, &ov12a10_ctrl_ops, V4L2_CID_ANALOGUE_GAIN,
-			  OV12A10_AGAIN_MIN, OV12A10_AGAIN_MAX,
-			  OV12A10_AGAIN_STEP, OV12A10_AGAIN_DEFAULT);
+			  ov12a10->chip->gain_min, ov12a10->chip->gain_max,
+			  1, ov12a10->chip->gain_min);
 
 	exposure_max = mode->vts - OV12A10_EXPOSURE_MARGIN;
 	ov12a10->exposure = v4l2_ctrl_new_std(
