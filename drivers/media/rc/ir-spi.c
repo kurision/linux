@@ -29,6 +29,9 @@ struct ir_spi_data {
 	u16 pulse;
 	u16 space;
 
+	/* Clock periods from the start of a word to the start of the next */
+	u32 word_clocks;
+
 	struct rc_dev *rc;
 	struct spi_device *spi;
 	struct regulator *regulator;
@@ -50,7 +53,8 @@ static int ir_spi_tx(struct rc_dev *dev, unsigned int *buffer, unsigned int coun
 		len += buffer[i];
 	}
 
-	tx_buf = kmalloc_objs(*tx_buf, len);
+	/* One more word, see below */
+	tx_buf = kmalloc_objs(*tx_buf, len + 1);
 	if (!tx_buf)
 		return -ENOMEM;
 
@@ -69,9 +73,17 @@ static int ir_spi_tx(struct rc_dev *dev, unsigned int *buffer, unsigned int coun
 			tx_buf[len++] = val;
 	}
 
+	/*
+	 * A signal ends with a pulse, whose last bit is an active one. Some
+	 * controllers hold the data line at the last bit, so end with a space
+	 * to be sure that the LED goes off.
+	 */
+	tx_buf[len++] = idata->space;
+
 	memset(&xfer, 0, sizeof(xfer));
 
-	xfer.speed_hz = idata->freq * IR_SPI_BITS_PER_PULSE;
+	xfer.speed_hz = idata->freq * idata->word_clocks;
+	xfer.bits_per_word = idata->spi->bits_per_word;
 	xfer.len = len * sizeof(*tx_buf);
 	xfer.tx_buf = tx_buf;
 
@@ -99,7 +111,7 @@ static int ir_spi_set_tx_carrier(struct rc_dev *dev, u32 carrier)
 	if (!carrier)
 		return -EINVAL;
 
-	if (carrier > idata->spi->max_speed_hz / IR_SPI_BITS_PER_PULSE)
+	if (carrier > idata->spi->max_speed_hz / idata->word_clocks)
 		return -EINVAL;
 
 	idata->freq = carrier;
@@ -128,6 +140,7 @@ static int ir_spi_probe(struct spi_device *spi)
 {
 	struct device *dev = &spi->dev;
 	int ret;
+	u32 gap;
 	u8 dc;
 	struct ir_spi_data *idata;
 
@@ -163,6 +176,24 @@ static int ir_spi_probe(struct spi_device *spi)
 	ir_spi_set_duty_cycle(idata->rc, dc);
 
 	idata->freq = IR_SPI_DEFAULT_FREQUENCY;
+
+	/*
+	 * Some controllers pause between words. The pause stretches the signal
+	 * and lowers the carrier, so make each period one word, and count the
+	 * pause as part of it.
+	 */
+	idata->word_clocks = IR_SPI_BITS_PER_PULSE;
+	if (!device_property_read_u32(dev, "word-gap-clocks", &gap)) {
+		if (gap > IR_SPI_BITS_PER_PULSE)
+			return dev_err_probe(dev, -EINVAL, "word gap too long\n");
+
+		spi->bits_per_word = IR_SPI_BITS_PER_PULSE;
+		ret = spi_setup(spi);
+		if (ret)
+			return ret;
+
+		idata->word_clocks += gap;
+	}
 
 	return devm_rc_register_device(dev, idata->rc);
 }

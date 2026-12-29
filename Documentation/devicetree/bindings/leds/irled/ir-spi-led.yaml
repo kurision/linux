@@ -36,6 +36,14 @@ properties:
 
   power-supply: true
 
+  word-gap-clocks:
+    $ref: /schemas/types.yaml#/definitions/uint32
+    maximum: 16
+    description:
+      Number of clock periods that the controller waits after each word. The
+      signal is then sent as one 16 bit word per carrier period, and the
+      clock is raised to make up for the pause.
+
 required:
   - compatible
   - reg
