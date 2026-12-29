@@ -75,6 +75,14 @@ config LEDS_MT6370_FLASH
 	  This driver can also be built as a module. If so, the module
 	  will be called "leds-mt6370-flash".
 
+config LEDS_PMI8950_TORCH
+	tristate "Torch mode of the Qualcomm PMI8950 flash module"
+	depends on MFD_SPMI_PMIC && REGULATOR && POWER_RESET_QCOM_PON
+	depends on LEDS_CLASS && OF
+	help
+	  This option enables the torch mode of the dual-channel flash module
+	  in the Qualcomm PMI8950 PMIC. Flash strobes are not supported.
+
 config LEDS_QCOM_FLASH
 	tristate "LED support for flash module inside Qualcomm PMIC"
 	depends on MFD_SPMI_PMIC || COMPILE_TEST
