@@ -954,13 +954,19 @@ static int venc_set_properties(struct venus_inst *inst)
 	if (ret)
 		return ret;
 
-	ptype = HFI_PROPERTY_PARAM_VENC_LTRMODE;
-	ltr_mode.ltr_count = ctr->ltr_count;
-	ltr_mode.ltr_mode = HFI_LTR_MODE_MANUAL;
-	ltr_mode.trust_mode = 1;
-	ret = hfi_session_set_property(inst, ptype, &ltr_mode);
-	if (ret)
-		return ret;
+	/* Manual mode without LTR frames hangs the encoder core on Venus 3.x */
+	if (ctr->ltr_count || inst->ltr_enabled) {
+		ptype = HFI_PROPERTY_PARAM_VENC_LTRMODE;
+		ltr_mode.ltr_count = ctr->ltr_count;
+		ltr_mode.ltr_mode = ctr->ltr_count ? HFI_LTR_MODE_MANUAL :
+						     HFI_LTR_MODE_DISABLE;
+		ltr_mode.trust_mode = 1;
+		ret = hfi_session_set_property(inst, ptype, &ltr_mode);
+		if (ret)
+			return ret;
+
+		inst->ltr_enabled = ctr->ltr_count;
+	}
 
 	switch (inst->hfi_codec) {
 	case HFI_VIDEO_CODEC_H264:
@@ -1049,6 +1055,8 @@ static int venc_init_session(struct venus_inst *inst)
 		return 0;
 	else if (ret)
 		return ret;
+
+	inst->ltr_enabled = false;
 
 	ret = venus_helper_set_stride(inst, inst->out_width,
 				      inst->out_height);
@@ -1310,34 +1318,44 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	/* Stopping has ended the session, REQBUFS is not needed to restart */
+	ret = venc_init_session(inst);
+	if (ret)
+		goto put_power;
+
 	ret = venus_pm_acquire_core(inst);
 	if (ret)
 		goto put_power;
 
-	ret = venc_pm_put(inst, true);
-	if (ret)
-		goto error;
-
 	ret = venc_set_properties(inst);
 	if (ret)
-		goto error;
+		goto put_power;
 
 	ret = venc_verify_conf(inst);
 	if (ret)
-		goto error;
+		goto put_power;
 
 	ret = venus_helper_set_num_bufs(inst, inst->num_input_bufs,
 					inst->num_output_bufs, 0);
 	if (ret)
-		goto error;
+		goto put_power;
 
 	venc_collect_capture_bufs(inst);
 
 	ret = venus_helper_vb2_start_streaming(inst);
 	if (ret)
-		goto error;
+		goto put_power;
 
 	inst->enc_state = VENUS_ENC_STATE_ENCODING;
+
+	/*
+	 * Keep the encoder powered until the first queue stops. Suspending it
+	 * between two frames cuts the clocks under a live session.
+	 */
+	if (inst->core->res->keep_enc_powered_while_streaming)
+		inst->enc_powered = true;
+	else
+		venc_pm_put(inst, true);
 
 	mutex_unlock(&inst->lock);
 
@@ -1358,12 +1376,23 @@ error:
 static void venc_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
+	bool put_power;
 	int ret;
 
-	/* An idle encoder may have been suspended while still streaming */
+	/* The second queue stops without the reference of the session */
 	ret = venc_pm_get(inst);
 
 	venus_helper_vb2_stop_streaming(q);
+
+	mutex_lock(&inst->lock);
+	put_power = inst->enc_powered;
+	inst->enc_powered = false;
+	/* Buffers queued before a restart must not complete empty */
+	inst->enc_state = VENUS_ENC_STATE_INIT;
+	mutex_unlock(&inst->lock);
+
+	if (put_power)
+		venc_pm_put(inst, true);
 
 	if (!ret)
 		venc_pm_put(inst, true);
