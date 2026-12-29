@@ -7,6 +7,7 @@
 
 #include <linux/acpi.h>
 #include <linux/atomic.h>
+#include <linux/bitfield.h>
 #include <linux/clk.h>
 #include <linux/delay.h>
 #include <linux/dmaengine.h>
@@ -17,6 +18,7 @@
 #include <linux/interconnect.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/module.h>
 #include <linux/platform_device.h>
 #include <linux/pm_runtime.h>
@@ -114,6 +116,10 @@
 /* Status, Error flags */
 #define I2C_STATUS_WR_BUFFER_FULL	BIT(0)
 #define I2C_STATUS_BUS_ACTIVE		BIT(8)
+#define I2C_STATUS_CLK_STATE_MASK		GENMASK(15, 13)
+#define I2C_CLK_RESET_BUSIDLE_STATE	0
+#define I2C_CLK_FORCED_LOW_STATE		5
+#define QUP_MAX_CLK_STATE_BITS		300
 #define I2C_STATUS_ERROR_MASK		0x38000fc
 #define QUP_STATUS_ERROR_FLAGS		0x7c
 
@@ -1363,6 +1369,34 @@ send_last_word:
 	writel(blk->tx_fifo_data, qup->base + QUP_OUT_FIFO_BASE);
 }
 
+static int qup_i2c_poll_clock_ready(struct qup_i2c_dev *qup)
+{
+	unsigned long bit_us = qup->one_byte_t / 9;
+	u32 status;
+	int ret;
+
+	ret = read_poll_timeout(readl, status,
+		(FIELD_GET(I2C_STATUS_CLK_STATE_MASK, status) ==
+		 I2C_CLK_RESET_BUSIDLE_STATE ||
+		 FIELD_GET(I2C_STATUS_CLK_STATE_MASK, status) ==
+		 I2C_CLK_FORCED_LOW_STATE) &&
+		!(readl(qup->base + QUP_OPERATIONAL) & QUP_OUT_NOT_EMPTY),
+		bit_us, QUP_MAX_CLK_STATE_BITS * bit_us, false,
+		qup->base + QUP_I2C_STATUS);
+	if (ret) {
+		dev_err_ratelimited(qup->dev,
+			"clock transition timeout: i2c=%#x op=%#x\n",
+			status, readl(qup->base + QUP_OPERATIONAL));
+		writel(1, qup->base + QUP_SW_RESET);
+		return ret;
+	}
+
+	if (qup->bus_err || qup->qup_err)
+		return (qup->bus_err & QUP_I2C_NACK_FLAG) ? -ENXIO : -EIO;
+
+	return 0;
+}
+
 /*
  * Main transfer function which read or write i2c data.
  * The QUP v2 supports reconfiguration during run in which multiple i2c sub
@@ -1438,6 +1472,10 @@ qup_i2c_conf_xfer_v2(struct qup_i2c_dev *qup, bool is_rx, bool is_first,
 
 	/* Move to pause state for all the transfers, except last one */
 	if (change_pause_state) {
+		ret = qup_i2c_poll_clock_ready(qup);
+		if (ret)
+			goto err;
+
 		ret = qup_i2c_change_state(qup, QUP_PAUSE_STATE);
 		if (ret)
 			goto err;
@@ -1991,21 +2029,20 @@ static int qup_i2c_pm_resume_runtime(struct device *device)
 
 static int qup_i2c_suspend(struct device *device)
 {
-	if (!pm_runtime_suspended(device))
-		return qup_i2c_pm_suspend_runtime(device);
-	return 0;
+	struct qup_i2c_dev *qup = dev_get_drvdata(device);
+
+	i2c_mark_adapter_suspended(&qup->adap);
+	return pm_runtime_force_suspend(device);
 }
 
 static int qup_i2c_resume(struct device *device)
 {
+	struct qup_i2c_dev *qup = dev_get_drvdata(device);
 	int ret;
 
-	ret = qup_i2c_pm_resume_runtime(device);
-	if (ret)
-		return ret;
-
-	pm_request_autosuspend(device);
-	return 0;
+	ret = pm_runtime_force_resume(device);
+	i2c_mark_adapter_resumed(&qup->adap);
+	return ret;
 }
 
 static const struct dev_pm_ops qup_i2c_qup_pm_ops = {
