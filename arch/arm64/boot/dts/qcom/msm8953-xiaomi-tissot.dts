@@ -387,6 +387,22 @@
 	};
 };
 
+/* Infrared LED for remote controls, on the data line */
+&spi_6 {
+	status = "okay";
+
+	irled@0 {
+		compatible = "ir-spi-led";
+		reg = <0>;
+
+		duty-cycle = /bits/ 8 <30>;
+		spi-max-frequency = <1088000>;
+		/* The controller waits two clocks after each word */
+		word-gap-clocks = <2>;
+		irda_regulator-supply = <&pm8953_l8>;
+	};
+};
+
 &tlmm {
 	gpio-reserved-ranges = <0 4>, <16 4>, <135 4>;
 
