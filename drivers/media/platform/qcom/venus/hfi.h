@@ -53,6 +53,7 @@ union hfi_get_property {
 #define EVT_SYS_WATCHDOG_TIMEOUT		2
 #define EVT_SYS_ERROR				3
 #define EVT_SESSION_ERROR			4
+#define EVT_SESSION_EOS				5
 
 /* HFI event callback structure */
 struct hfi_event_data {

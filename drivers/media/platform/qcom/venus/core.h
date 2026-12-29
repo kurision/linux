@@ -10,6 +10,8 @@
 #include <linux/bitops.h>
 #include <linux/dma-mapping.h>
 #include <linux/list.h>
+#include <linux/spinlock.h>
+#include <linux/workqueue.h>
 #include <media/videobuf2-v4l2.h>
 #include <media/v4l2-ctrls.h>
 #include <media/v4l2-device.h>
@@ -33,6 +35,8 @@
 
 #define VENUS_NP_RESERVE_IOVA_START	0x0
 #define VENUS_NP_RESERVE_IOVA_SIZE	0x25800000
+
+#define VENUS_QUIRK_BUFFERLESS_EOS	BIT(0)
 
 extern int venus_fw_debug;
 
@@ -111,6 +115,7 @@ struct venus_resources {
 	const char *enc_nodename;
 	const char *dec_nodename;
 	const struct firmware_version *min_fw;
+	bool keep_dec_powered_while_streaming;
 };
 
 enum venus_fmt {
@@ -194,6 +199,7 @@ struct venus_format {
  * @ocs:	OF changeset pointer
  * @hwmode_dev:	a flag indicating that HW_CTRL_TRIGGER is used in clock driver
  * @iova_state: a pointer to an array of dma_iova_state entries reserved for restricted IOVA region
+ * @quirks:	firmware quirks, VENUS_QUIRK_*
  */
 struct venus_core {
 	void __iomem *base;
@@ -256,6 +262,7 @@ struct venus_core {
 	struct of_changeset *ocs;
 	bool hwmode_dev;
 	struct dma_iova_state *iova_state;
+	unsigned long quirks;
 };
 
 struct vdec_controls {
@@ -351,6 +358,8 @@ struct venus_buffer {
 	struct list_head reg_list;
 	u32 flags;
 	struct list_head ref_list;
+	bool queued_to_firmware;
+	atomic_t capture_pending;
 };
 
 struct clock_data {
@@ -463,6 +472,11 @@ enum venus_inst_modes {
  * @drain_active:	Drain sequence is in progress
  * @flags:	bitmask flags describing current instance mode
  * @dpb_ids:	DPB buffer ID's
+ * @eos_lock:		protects scheduling and cancellation of bufferless EOS work
+ * @eos_work:		delivers bufferless EOS outside the firmware IRQ thread
+ * @eos_work_enabled:	accepts one bufferless EOS per decode sequence
+ * @eos_pending:		next capture buffer must complete with LAST
+ * @eos_received:		bufferless EOS has stopped capture submission
  */
 struct venus_inst {
 	struct list_head list;
@@ -534,6 +548,11 @@ struct venus_inst {
 	bool drain_active;
 	enum venus_inst_modes flags;
 	struct ida dpb_ids;
+	spinlock_t eos_lock;
+	struct work_struct eos_work;
+	bool eos_work_enabled;
+	bool eos_pending;
+	bool eos_received;
 };
 
 #define IS_V1(core)	((core)->res->hfi_version == HFI_VERSION_1XX)

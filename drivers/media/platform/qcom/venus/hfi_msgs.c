@@ -586,6 +586,14 @@ static void hfi_session_ftb_done(struct venus_core *core,
 			buffer_type = HFI_BUFFER_OUTPUT2;
 
 		error = pkt->error_type;
+		if ((core->quirks & VENUS_QUIRK_BUFFERLESS_EOS) &&
+		    buffer_type == inst->opb_buftype &&
+		    (hfi_flags & HFI_BUFFERFLAG_EOS) &&
+		    !error && !filled_len && !pkt->packet_buffer) {
+			inst->error = HFI_ERR_NONE;
+			inst->ops->event_notify(inst, EVT_SESSION_EOS, NULL);
+			return;
+		}
 	} else {
 		error = HFI_ERR_SESSION_INVALID_PARAMETER;
 	}

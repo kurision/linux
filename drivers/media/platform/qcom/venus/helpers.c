@@ -502,6 +502,10 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 	struct vb2_buffer *vb = &vbuf->vb2_buf;
 	unsigned int type = vb->type;
 	struct hfi_frame_data fdata;
+	bool track_capture = inst->session_type == VIDC_SESSION_TYPE_DEC &&
+			     type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE &&
+			     (inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS);
+	int ret;
 
 	memset(&fdata, 0, sizeof(fdata));
 	fdata.alloc_len = buf->size;
@@ -532,7 +536,12 @@ session_process_buf(struct venus_inst *inst, struct vb2_v4l2_buffer *vbuf)
 		fdata.offset = 0;
 	}
 
-	return hfi_session_process_buf(inst, &fdata);
+	if (track_capture)
+		WRITE_ONCE(buf->queued_to_firmware, true);
+	ret = hfi_session_process_buf(inst, &fdata);
+	if (track_capture && ret)
+		WRITE_ONCE(buf->queued_to_firmware, false);
+	return ret;
 }
 
 static bool is_dynamic_bufmode(struct venus_inst *inst)
@@ -1362,15 +1371,21 @@ static void delayed_process_buf_func(struct work_struct *work)
 	if (!(inst->streamon_out & inst->streamon_cap))
 		goto unlock;
 
+	if (READ_ONCE(inst->eos_received))
+		goto unlock;
+
 	list_for_each_entry_safe(buf, n, &inst->delayed_process, ref_list) {
 		if (buf->flags & HFI_BUFFERFLAG_READONLY)
+			continue;
+
+		list_del_init(&buf->ref_list);
+		/* The firmware may have returned this buffer while it waited. */
+		if (!atomic_xchg(&buf->capture_pending, 0))
 			continue;
 
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret)
 			return_buf_error(inst, &buf->vb);
-
-		list_del_init(&buf->ref_list);
 	}
 unlock:
 	mutex_unlock(&inst->lock);
@@ -1449,6 +1464,8 @@ int venus_helper_vb2_buf_init(struct vb2_buffer *vb)
 
 	buf->size = vb2_plane_size(vb, 0);
 	buf->dma_addr = vb2_dma_contig_plane_dma_addr(vb, 0);
+	INIT_LIST_HEAD(&buf->ref_list);
+	atomic_set(&buf->capture_pending, 0);
 
 	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
 		list_add_tail(&buf->reg_list, &inst->registeredbufs);
@@ -1480,6 +1497,12 @@ int venus_helper_vb2_buf_prepare(struct vb2_buffer *vb)
 	    vb2_plane_size(vb, 0) < inst->input_buf_size)
 		return -EINVAL;
 
+	if (!is_dynamic_bufmode(inst) &&
+	    (inst->streamon_out && inst->streamon_cap) &&
+	    (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) &&
+	    vb->index >= inst->num_output_bufs)
+		return -EBUSY;
+
 	return 0;
 }
 EXPORT_SYMBOL_GPL(venus_helper_vb2_buf_prepare);
@@ -1500,6 +1523,14 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 	struct v4l2_m2m_ctx *m2m_ctx = inst->m2m_ctx;
 	int ret;
 
+	if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+	    V4L2_TYPE_IS_CAPTURE(vb->type)) {
+		struct venus_buffer *buf = to_venus_buffer(vbuf);
+
+		/* Publish ownership before the firmware callback can find the buffer. */
+		list_del_init(&buf->ref_list);
+		atomic_set(&buf->capture_pending, 1);
+	}
 	v4l2_m2m_buf_queue(m2m_ctx, vbuf);
 
 	/* Skip processing queued capture buffers after LAST flag */
@@ -1517,6 +1548,10 @@ void venus_helper_vb2_buf_queue(struct vb2_buffer *vb)
 	if (vb2_start_streaming_called(vb->vb2_queue)) {
 		ret = is_buf_refed(inst, vbuf);
 		if (ret)
+			return;
+
+		if (V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
+		    READ_ONCE(inst->eos_received))
 			return;
 
 		ret = session_process_buf(inst, vbuf);
@@ -1605,6 +1640,23 @@ int venus_helper_process_initial_cap_bufs(struct venus_inst *inst)
 	int ret;
 
 	v4l2_m2m_for_each_dst_buf_safe(m2m_ctx, buf, n) {
+		struct venus_buffer *vbuf = to_venus_buffer(&buf->vb);
+
+		if (inst->session_type == VIDC_SESSION_TYPE_DEC &&
+		    (inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS)) {
+			if (READ_ONCE(inst->eos_received))
+				break;
+			if (READ_ONCE(vbuf->queued_to_firmware))
+				continue;
+			if (vbuf->flags & HFI_BUFFERFLAG_READONLY) {
+				if (list_empty(&vbuf->ref_list))
+					list_add_tail(&vbuf->ref_list,
+						      &inst->delayed_process);
+				schedule_work(&inst->delayed_process_work);
+				continue;
+			}
+			list_del_init(&vbuf->ref_list);
+		}
 		ret = session_process_buf(inst, &buf->vb);
 		if (ret) {
 			return_buf_error(inst, &buf->vb);

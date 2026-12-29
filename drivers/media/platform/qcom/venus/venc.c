@@ -524,6 +524,9 @@ static int venc_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static int venc_pm_get(struct venus_inst *inst);
+static int venc_pm_put(struct venus_inst *inst, bool autosuspend);
+
 static int
 venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 {
@@ -532,6 +535,11 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 	int ret = 0;
 
 	ret = v4l2_m2m_ioctl_try_encoder_cmd(file, fh, cmd);
+	if (ret)
+		return ret;
+
+	/* An idle encoder may have been suspended while still streaming */
+	ret = venc_pm_get(inst);
 	if (ret)
 		return ret;
 
@@ -548,7 +556,10 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 
 		fdata.buffer_type = HFI_BUFFER_INPUT;
 		fdata.flags |= HFI_BUFFERFLAG_EOS;
-		fdata.device_addr = 0xdeadb000;
+		if (IS_V3(inst->core))
+			fdata.device_addr = 0;
+		else
+			fdata.device_addr = 0xdeadb000;
 
 		ret = hfi_session_process_buf(inst, &fdata);
 
@@ -566,6 +577,7 @@ venc_encoder_cmd(struct file *file, void *fh, struct v4l2_encoder_cmd *cmd)
 
 unlock:
 	mutex_unlock(&inst->lock);
+	venc_pm_put(inst, true);
 	return ret;
 }
 
@@ -879,6 +891,10 @@ static int venc_set_properties(struct venus_inst *inst)
 		if (ctr->header_mode == V4L2_MPEG_VIDEO_HEADER_MODE_SEPARATE)
 			en.enable = 0;
 		else
+			en.enable = 1;
+
+		/* Seems to be broken */
+		if (IS_V3(inst->core) && is_fw_rev_or_older(inst->core, 4, 4, 60))
 			en.enable = 1;
 
 		ret = hfi_session_set_property(inst, ptype, &en);
@@ -1245,6 +1261,29 @@ static int venc_verify_conf(struct venus_inst *inst)
 	return 0;
 }
 
+/*
+ * Firmware without dynamic output buffers wants every capture buffer registered
+ * before the session loads. Stopping empties the list, and buf_init runs only
+ * once for MMAP buffers, so collect them again on each start.
+ */
+static void venc_collect_capture_bufs(struct venus_inst *inst)
+{
+	struct vb2_queue *q = v4l2_m2m_get_dst_vq(inst->m2m_ctx);
+	struct vb2_buffer *vb;
+	unsigned int i;
+
+	INIT_LIST_HEAD(&inst->registeredbufs);
+
+	for (i = 0; i < q->max_num_buffers; i++) {
+		vb = vb2_get_buffer(q, i);
+		if (!vb || !vb->planes[0].mem_priv)
+			continue;
+
+		list_add_tail(&to_venus_buffer(to_vb2_v4l2_buffer(vb))->reg_list,
+			      &inst->registeredbufs);
+	}
+}
+
 static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
@@ -1292,6 +1331,8 @@ static int venc_start_streaming(struct vb2_queue *q, unsigned int count)
 	if (ret)
 		goto error;
 
+	venc_collect_capture_bufs(inst);
+
 	ret = venus_helper_vb2_start_streaming(inst);
 	if (ret)
 		goto error;
@@ -1312,6 +1353,20 @@ error:
 		inst->streamon_cap = 0;
 	mutex_unlock(&inst->lock);
 	return ret;
+}
+
+static void venc_stop_streaming(struct vb2_queue *q)
+{
+	struct venus_inst *inst = vb2_get_drv_priv(q);
+	int ret;
+
+	/* An idle encoder may have been suspended while still streaming */
+	ret = venc_pm_get(inst);
+
+	venus_helper_vb2_stop_streaming(q);
+
+	if (!ret)
+		venc_pm_put(inst, true);
 }
 
 static void venc_vb2_buf_queue(struct vb2_buffer *vb)
@@ -1342,7 +1397,7 @@ static const struct vb2_ops venc_vb2_ops = {
 	.buf_cleanup = venc_buf_cleanup,
 	.buf_prepare = venus_helper_vb2_buf_prepare,
 	.start_streaming = venc_start_streaming,
-	.stop_streaming = venus_helper_vb2_stop_streaming,
+	.stop_streaming = venc_stop_streaming,
 	.buf_queue = venc_vb2_buf_queue,
 };
 

@@ -544,12 +544,112 @@ static int vdec_subscribe_event(struct v4l2_fh *fh,
 	}
 }
 
+static void vdec_eos_enable(struct venus_inst *inst)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&inst->eos_lock, flags);
+	inst->eos_work_enabled = true;
+	spin_unlock_irqrestore(&inst->eos_lock, flags);
+}
+
+static void vdec_eos_disable(struct venus_inst *inst)
+{
+	unsigned long flags;
+
+	spin_lock_irqsave(&inst->eos_lock, flags);
+	inst->eos_work_enabled = false;
+	spin_unlock_irqrestore(&inst->eos_lock, flags);
+}
+
+static void vdec_eos_cancel(struct venus_inst *inst)
+{
+	vdec_eos_disable(inst);
+	cancel_work_sync(&inst->eos_work);
+}
+
+static void vdec_queue_eos(struct venus_inst *inst)
+{
+	unsigned long flags;
+
+	/* IRQ processing must remain able to complete a concurrent flush. */
+	spin_lock_irqsave(&inst->eos_lock, flags);
+	if (inst->eos_work_enabled) {
+		inst->eos_work_enabled = false;
+		WRITE_ONCE(inst->eos_received, true);
+		schedule_work(&inst->eos_work);
+	}
+	spin_unlock_irqrestore(&inst->eos_lock, flags);
+}
+
+static void vdec_complete_eos(struct venus_inst *inst,
+			      struct vb2_v4l2_buffer *vbuf)
+{
+	static const struct v4l2_event eos = { .type = V4L2_EVENT_EOS };
+	struct vb2_buffer *vb = &vbuf->vb2_buf;
+	struct venus_buffer *buf = to_venus_buffer(vbuf);
+
+	lockdep_assert_held(&inst->lock);
+
+	list_del_init(&buf->ref_list);
+	atomic_set(&buf->capture_pending, 0);
+	vbuf->flags = V4L2_BUF_FLAG_LAST;
+	vbuf->field = V4L2_FIELD_NONE;
+	vbuf->sequence = inst->sequence_cap++;
+	vb2_set_plane_payload(vb, 0, 0);
+	vb->planes[0].data_offset = 0;
+	vb->timestamp = 0;
+	inst->eos_pending = false;
+	inst->drain_active = false;
+	inst->codec_state = VENUS_DEC_STATE_STOPPED;
+	v4l2_event_queue_fh(&inst->fh, &eos);
+	v4l2_m2m_buf_done(vbuf, VB2_BUF_STATE_DONE);
+}
+
+static void vdec_eos_work(struct work_struct *work)
+{
+	struct venus_inst *inst = container_of(work, struct venus_inst, eos_work);
+	struct vb2_v4l2_buffer *vbuf = NULL;
+	struct venus_buffer *buf;
+
+	mutex_lock(&inst->lock);
+	if (!inst->streamon_out || !inst->streamon_cap || inst->session_error ||
+	    !READ_ONCE(inst->eos_received))
+		goto unlock;
+	if (inst->codec_state != VENUS_DEC_STATE_DRAIN &&
+	    inst->codec_state != VENUS_DEC_STATE_DECODING) {
+		dev_warn_ratelimited(inst->core->dev_dec,
+				     "bufferless EOS in decoder state %u\n",
+				     inst->codec_state);
+		goto unlock;
+	}
+
+	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
+		if (READ_ONCE(buf->queued_to_firmware))
+			continue;
+		vbuf = venus_helper_find_buf(inst, V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE,
+					    buf->vb.vb2_buf.index);
+		if (vbuf)
+			break;
+	}
+	if (vbuf)
+		vdec_complete_eos(inst, vbuf);
+	else
+		inst->eos_pending = true;
+unlock:
+	mutex_unlock(&inst->lock);
+}
+
+static int vdec_pm_get(struct venus_inst *inst);
+static int vdec_pm_put(struct venus_inst *inst, bool autosuspend);
+
 static int
 vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 {
 	struct venus_inst *inst = to_inst(file);
 	struct vb2_queue *dst_vq;
 	struct hfi_frame_data fdata = {0};
+	bool was_decoding;
 	int ret;
 
 	ret = v4l2_m2m_ioctl_try_decoder_cmd(file, fh, cmd);
@@ -558,12 +658,22 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 
 	mutex_lock(&inst->lock);
 
+	if (cmd->cmd == V4L2_DEC_CMD_STOP &&
+	    !(inst->streamon_out && inst->streamon_cap))
+		goto unlock;
+
+	if (inst->codec_state == VENUS_DEC_STATE_DRAIN ||
+	    (cmd->cmd == V4L2_DEC_CMD_STOP && inst->drain_active)) {
+		ret = -EBUSY;
+		goto unlock;
+	}
+
 	if (cmd->cmd == V4L2_DEC_CMD_STOP) {
 		/*
 		 * Implement V4L2_DEC_CMD_STOP by enqueue an empty buffer on
 		 * decoder input to signal EOS.
 		 */
-		if (!(inst->streamon_out && inst->streamon_cap))
+		if (inst->codec_state == VENUS_DEC_STATE_STOPPED)
 			goto unlock;
 
 		fdata.buffer_type = HFI_BUFFER_INPUT;
@@ -574,24 +684,44 @@ vdec_decoder_cmd(struct file *file, void *fh, struct v4l2_decoder_cmd *cmd)
 		 * avoids misapplying this quirk and breaking VP9 decode on SC7280.
 		 */
 
-		if (IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87))
+		if ((IS_IRIS2(inst->core) && is_fw_rev_or_older(inst->core, 1, 0, 87)) ||
+		    IS_V3(inst->core))
 			fdata.device_addr = 0;
 		else
 			fdata.device_addr = 0xdeadb000;
 
-		ret = hfi_session_process_buf(inst, &fdata);
+		ret = vdec_pm_get(inst);
+		if (ret)
+			goto unlock;
 
-		if (!ret && inst->codec_state == VENUS_DEC_STATE_DECODING) {
+		/* LAST can arrive as soon as the EOS is submitted. */
+		was_decoding = inst->codec_state == VENUS_DEC_STATE_DECODING;
+		if (was_decoding) {
 			inst->codec_state = VENUS_DEC_STATE_DRAIN;
 			inst->drain_active = true;
 		}
+		ret = hfi_session_process_buf(inst, &fdata);
+		if (ret && was_decoding &&
+		    inst->codec_state == VENUS_DEC_STATE_DRAIN) {
+			inst->codec_state = VENUS_DEC_STATE_DECODING;
+			inst->drain_active = false;
+		}
+		vdec_pm_put(inst, true);
 	} else if (cmd->cmd == V4L2_DEC_CMD_START &&
 		   inst->codec_state == VENUS_DEC_STATE_STOPPED) {
 		dst_vq = v4l2_m2m_get_vq(inst->fh.m2m_ctx,
 					 V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE);
 		vb2_clear_last_buffer_dequeued(dst_vq);
 
+		if (inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS) {
+			WRITE_ONCE(inst->eos_received, false);
+			ret = venus_helper_process_initial_cap_bufs(inst);
+			if (ret)
+				goto unlock;
+			schedule_work(&inst->delayed_process_work);
+		}
 		inst->codec_state = VENUS_DEC_STATE_DECODING;
+		vdec_eos_enable(inst);
 	}
 
 unlock:
@@ -1039,6 +1169,8 @@ static int vdec_verify_conf(struct venus_inst *inst)
 
 static int vdec_start_capture(struct venus_inst *inst)
 {
+	enum venus_dec_state old_state;
+	u32 old_sequence;
 	int ret;
 
 	if (!inst->streamon_out)
@@ -1051,6 +1183,7 @@ static int vdec_start_capture(struct venus_inst *inst)
 		venus_helper_queue_dpb_bufs(inst);
 		venus_helper_process_initial_cap_bufs(inst);
 		inst->streamon_cap = 1;
+		vdec_eos_enable(inst);
 		return 0;
 	}
 
@@ -1079,31 +1212,39 @@ reconfigure:
 	if (ret)
 		goto err;
 
+	/* A resumed drain may return LAST before CAPTURE setup finishes. */
+	old_state = inst->codec_state;
+	old_sequence = inst->sequence_cap;
+	inst->codec_state = inst->drain_active ? VENUS_DEC_STATE_DRAIN :
+						 VENUS_DEC_STATE_DECODING;
+	inst->sequence_cap = 0;
+	inst->eos_pending = false;
+	WRITE_ONCE(inst->eos_received, false);
+	vdec_eos_enable(inst);
+
 	ret = hfi_session_continue(inst);
 	if (ret)
-		goto free_dpb_bufs;
+		goto restore_state;
 
 	ret = venus_helper_queue_dpb_bufs(inst);
 	if (ret)
-		goto free_dpb_bufs;
+		goto restore_state;
 
 	ret = venus_helper_process_initial_cap_bufs(inst);
 	if (ret)
-		goto free_dpb_bufs;
-
-	inst->codec_state = VENUS_DEC_STATE_DECODING;
-
-	if (inst->drain_active)
-		inst->codec_state = VENUS_DEC_STATE_DRAIN;
+		goto restore_state;
 
 	inst->streamon_cap = 1;
-	inst->sequence_cap = 0;
 	inst->reconfig = false;
-	inst->drain_active = false;
 
 	return 0;
 
-free_dpb_bufs:
+restore_state:
+	vdec_eos_disable(inst);
+	WRITE_ONCE(inst->eos_received, false);
+	if (inst->codec_state != VENUS_DEC_STATE_STOPPED)
+		inst->codec_state = old_state;
+	inst->sequence_cap = old_sequence;
 	venus_helper_free_dpb_bufs(inst);
 err:
 	return ret;
@@ -1178,13 +1319,27 @@ static int vdec_start_output(struct venus_inst *inst)
 	inst->codec_state = VENUS_DEC_STATE_INIT;
 
 done:
-	inst->streamon_out = 1;
+	if (!ret)
+		inst->streamon_out = 1;
 	return ret;
+}
+
+static void vdec_drop_delayed_bufs(struct venus_inst *inst)
+{
+	struct venus_buffer *buf, *next;
+
+	lockdep_assert_held(&inst->lock);
+
+	list_for_each_entry_safe(buf, next, &inst->delayed_process, ref_list) {
+		atomic_set(&buf->capture_pending, 0);
+		list_del_init(&buf->ref_list);
+	}
 }
 
 static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
+	bool keep_powered = inst->core->res->keep_dec_powered_while_streaming;
 	int ret;
 
 	mutex_lock(&inst->lock);
@@ -1200,11 +1355,16 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 		if (ret)
 			goto put_power;
 
-		ret = vdec_pm_put(inst, true);
-		if (ret)
-			goto error;
+		if (!keep_powered) {
+			ret = vdec_pm_put(inst, true);
+			if (ret)
+				goto error;
+		}
 
+		/* Keep the clocks on while firmware holds input, even without CAPTURE. */
 		ret = vdec_start_output(inst);
+		if (ret && keep_powered)
+			goto put_power;
 	}
 
 	if (ret)
@@ -1216,6 +1376,8 @@ static int vdec_start_streaming(struct vb2_queue *q, unsigned int count)
 put_power:
 	vdec_pm_put(inst, false);
 error:
+	if (V4L2_TYPE_IS_CAPTURE(q->type))
+		vdec_drop_delayed_bufs(inst);
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_QUEUED);
 	mutex_unlock(&inst->lock);
 	return ret;
@@ -1229,13 +1391,39 @@ static void vdec_cancel_dst_buffers(struct venus_inst *inst)
 		v4l2_m2m_buf_done(buf, VB2_BUF_STATE_ERROR);
 }
 
+static void vdec_reset_capture_ownership(struct venus_inst *inst)
+{
+	struct venus_buffer *buf;
+
+	lockdep_assert_held(&inst->lock);
+
+	/* A completed flush releases output targets, not necessarily DPB refs. */
+	if (!(inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS))
+		return;
+	list_for_each_entry(buf, &inst->registeredbufs, reg_list) {
+		WRITE_ONCE(buf->queued_to_firmware, false);
+		list_del_init(&buf->ref_list);
+	}
+}
+
 static int vdec_stop_capture(struct venus_inst *inst)
 {
 	int ret = 0;
 
+	if ((inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS) &&
+	    (inst->codec_state == VENUS_DEC_STATE_DRAIN ||
+	     inst->codec_state == VENUS_DEC_STATE_STOPPED)) {
+		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		if (ret)
+			return ret;
+		vdec_reset_capture_ownership(inst);
+	}
+
 	switch (inst->codec_state) {
 	case VENUS_DEC_STATE_DECODING:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			vdec_reset_capture_ownership(inst);
 		fallthrough;
 	case VENUS_DEC_STATE_DRAIN:
 		inst->codec_state = VENUS_DEC_STATE_STOPPED;
@@ -1246,6 +1434,8 @@ static int vdec_stop_capture(struct venus_inst *inst)
 		break;
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_OUTPUT, true);
+		if (!ret)
+			vdec_reset_capture_ownership(inst);
 		inst->codec_state = VENUS_DEC_STATE_CAPTURE_SETUP;
 		venus_helper_free_dpb_bufs(inst);
 		break;
@@ -1266,47 +1456,60 @@ static int vdec_stop_output(struct venus_inst *inst)
 	case VENUS_DEC_STATE_STOPPED:
 	case VENUS_DEC_STATE_DRC:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			vdec_reset_capture_ownership(inst);
 		inst->codec_state = VENUS_DEC_STATE_SEEK;
 		break;
 	case VENUS_DEC_STATE_INIT:
 	case VENUS_DEC_STATE_CAPTURE_SETUP:
 		ret = hfi_session_flush(inst, HFI_FLUSH_ALL, true);
+		if (!ret)
+			vdec_reset_capture_ownership(inst);
 		break;
 	default:
 		break;
 	}
 
+	inst->drain_active = false;
 	return ret;
 }
 
 static void vdec_stop_streaming(struct vb2_queue *q)
 {
 	struct venus_inst *inst = vb2_get_drv_priv(q);
+	bool put_power = false;
 	int ret = -EINVAL;
 
+	vdec_eos_cancel(inst);
 	vdec_pm_get_put(inst);
 
 	mutex_lock(&inst->lock);
+	inst->eos_pending = false;
+	WRITE_ONCE(inst->eos_received, false);
 
-	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (q->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		vdec_drop_delayed_bufs(inst);
 		ret = vdec_stop_capture(inst);
-	else
+	} else {
 		ret = vdec_stop_output(inst);
+	}
 
 	venus_helper_buffers_done(inst, q->type, VB2_BUF_STATE_ERROR);
 
 	inst->session_error = 0;
 
-	if (ret)
-		goto unlock;
-
-	if (q->type == V4L2_BUF_TYPE_VIDEO_OUTPUT_MPLANE)
+	if (V4L2_TYPE_IS_OUTPUT(q->type)) {
+		put_power = inst->streamon_out &&
+			    inst->core->res->keep_dec_powered_while_streaming;
 		inst->streamon_out = 0;
-	else
+	} else if (!ret) {
 		inst->streamon_cap = 0;
+	}
 
-unlock:
 	mutex_unlock(&inst->lock);
+
+	if (put_power)
+		vdec_pm_put(inst, true);
 }
 
 static void vdec_session_release(struct venus_inst *inst)
@@ -1314,6 +1517,7 @@ static void vdec_session_release(struct venus_inst *inst)
 	struct venus_core *core = inst->core;
 	int ret, abort = 0;
 
+	vdec_eos_cancel(inst);
 	vdec_pm_get(inst);
 
 	mutex_lock(&inst->lock);
@@ -1361,9 +1565,11 @@ static void vdec_buf_cleanup(struct vb2_buffer *vb)
 	struct venus_buffer *buf = to_venus_buffer(vbuf);
 
 	mutex_lock(&inst->lock);
-	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE)
+	if (vb->type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		list_del_init(&buf->ref_list);
 		if (!list_empty(&inst->registeredbufs))
 			list_del_init(&buf->reg_list);
+	}
 	mutex_unlock(&inst->lock);
 
 	inst->buf_count--;
@@ -1380,6 +1586,13 @@ static void vdec_vb2_buf_queue(struct vb2_buffer *vb)
 	vdec_pm_get_put(inst);
 
 	mutex_lock(&inst->lock);
+
+	if (inst->eos_pending &&
+	    V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type)) {
+		vdec_complete_eos(inst, vbuf);
+		mutex_unlock(&inst->lock);
+		return;
+	}
 
 	if (inst->next_buf_last && V4L2_TYPE_IS_CAPTURE(vb->vb2_queue->type) &&
 	    inst->codec_state == VENUS_DEC_STATE_DRC) {
@@ -1427,6 +1640,12 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	vbuf = venus_helper_find_buf(inst, type, tag);
 	if (!vbuf) {
 		venus_helper_change_dpb_owner(inst, vbuf, type, buf_type, tag);
+		if ((inst->core->quirks & VENUS_QUIRK_BUFFERLESS_EOS) &&
+		    buf_type == inst->opb_buftype && !bytesused &&
+		    (flags & V4L2_BUF_FLAG_LAST) && inst->error == HFI_ERR_NONE &&
+		    !(hfi_flags & (HFI_BUFFERFLAG_DATACORRUPT |
+				   HFI_BUFFERFLAG_DROP_FRAME)))
+			vdec_queue_eos(inst);
 		return;
 	}
 
@@ -1435,6 +1654,10 @@ static void vdec_buf_done(struct venus_inst *inst, unsigned int buf_type,
 	vb = &vbuf->vb2_buf;
 
 	if (type == V4L2_BUF_TYPE_VIDEO_CAPTURE_MPLANE) {
+		struct venus_buffer *buf = to_venus_buffer(vbuf);
+
+		atomic_set(&buf->capture_pending, 0);
+		WRITE_ONCE(buf->queued_to_firmware, false);
 		vb2_set_plane_payload(vb, 0, bytesused);
 		vb->planes[0].data_offset = data_offset;
 		vb->timestamp = timestamp_us * NSEC_PER_USEC;
@@ -1577,6 +1800,9 @@ static void vdec_event_notify(struct venus_inst *inst, u32 event,
 	vdec_pm_touch(inst);
 
 	switch (event) {
+	case EVT_SESSION_EOS:
+		vdec_queue_eos(inst);
+		break;
 	case EVT_SESSION_ERROR:
 		inst->session_error = true;
 		venus_helper_vb2_queue_error(inst);
@@ -1693,6 +1919,8 @@ static int vdec_open(struct file *file)
 	INIT_LIST_HEAD(&inst->list);
 	mutex_init(&inst->lock);
 	mutex_init(&inst->ctx_q_lock);
+	spin_lock_init(&inst->eos_lock);
+	INIT_WORK(&inst->eos_work, vdec_eos_work);
 
 	inst->core = core;
 	inst->session_type = VIDC_SESSION_TYPE_DEC;
@@ -1760,7 +1988,14 @@ static int vdec_close(struct file *file)
 	struct venus_inst *inst = to_inst(file);
 
 	vdec_pm_get(inst);
-	cancel_work_sync(&inst->delayed_process_work);
+	vdec_eos_cancel(inst);
+	/* Firmware callbacks during teardown must not queue the work again. */
+	disable_work_sync(&inst->delayed_process_work);
+
+	/* Unprepared DMABUF buffers never reach vdec_buf_cleanup(). */
+	if (!inst->buf_count && inst->state != INST_UNINIT)
+		vdec_session_release(inst);
+
 	venus_close_common(inst, file);
 	ida_destroy(&inst->dpb_ids);
 	vdec_pm_put(inst, false);
