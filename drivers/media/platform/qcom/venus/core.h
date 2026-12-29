@@ -45,6 +45,18 @@ struct freq_tbl {
 	unsigned long freq;
 };
 
+/**
+ * struct codec_cycles - core clock cycles needed for one macroblock
+ * @session_type:	VIDC_SESSION_TYPE_ENC or VIDC_SESSION_TYPE_DEC
+ * @pixfmt:		V4L2 coded format, or 0 for any format
+ * @cycles_per_mb:	cycles per macroblock
+ */
+struct codec_cycles {
+	u32 session_type;
+	u32 pixfmt;
+	u32 cycles_per_mb;
+};
+
 struct reg_val {
 	u32 reg;
 	u32 value;
@@ -78,6 +90,9 @@ struct venus_resources {
 	u64 dma_mask;
 	const struct freq_tbl *freq_tbl;
 	unsigned int freq_tbl_size;
+	const struct codec_cycles *cycles_tbl;
+	unsigned int cycles_tbl_size;
+	unsigned long min_session_freq;
 	const struct bw_tbl *bw_tbl_enc;
 	unsigned int bw_tbl_enc_size;
 	const struct bw_tbl *bw_tbl_dec;
@@ -116,6 +131,8 @@ struct venus_resources {
 	const char *dec_nodename;
 	const struct firmware_version *min_fw;
 	bool keep_dec_powered_while_streaming;
+	bool keep_enc_powered_while_streaming;
+	bool sw_power_collapse;
 };
 
 enum venus_fmt {
@@ -421,6 +438,8 @@ enum venus_inst_modes {
  * @fh:	 a holder of v4l file handle structure
  * @streamon_cap: stream on flag for capture queue
  * @streamon_out: stream on flag for output queue
+ * @enc_powered: the encoder holds a runtime PM reference while it streams
+ * @ltr_enabled: LTR mode is set in the encoder session
  * @width:	current capture width
  * @height:	current capture height
  * @crop:	current crop rectangle
@@ -497,6 +516,8 @@ struct venus_inst {
 	} controls;
 	struct v4l2_fh fh;
 	unsigned int streamon_cap, streamon_out;
+	bool enc_powered;
+	bool ltr_enabled;
 	u32 width;
 	u32 height;
 	struct v4l2_rect crop;

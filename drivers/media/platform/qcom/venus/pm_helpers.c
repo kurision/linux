@@ -8,6 +8,8 @@
 #include <linux/interconnect.h>
 #include <linux/iopoll.h>
 #include <linux/kernel.h>
+#include <linux/lockdep.h>
+#include <linux/math64.h>
 #include <linux/pm_domain.h>
 #include <linux/pm_opp.h>
 #include <linux/pm_runtime.h>
@@ -257,13 +259,62 @@ static int load_scale_bw(struct venus_core *core)
 	return icc_set_bw(core->video_path, total_avg, total_peak);
 }
 
+static u32 cycles_per_mb(struct venus_inst *inst)
+{
+	const struct venus_resources *res = inst->core->res;
+	const struct codec_cycles *tbl = res->cycles_tbl;
+	u32 pixfmt;
+	unsigned int i;
+
+	pixfmt = inst->session_type == VIDC_SESSION_TYPE_DEC ?
+			inst->fmt_out->pixfmt : inst->fmt_cap->pixfmt;
+
+	for (i = 0; i < res->cycles_tbl_size; i++) {
+		if (tbl[i].session_type == inst->session_type &&
+		    (!tbl[i].pixfmt || tbl[i].pixfmt == pixfmt))
+			return tbl[i].cycles_per_mb;
+	}
+
+	return 0;
+}
+
+/* Get the lowest rate which provides the cycles that all sessions need */
+static unsigned long cycles_to_freq(struct venus_core *core)
+{
+	const struct venus_resources *res = core->res;
+	unsigned int i = res->freq_tbl_size - 1;
+	struct venus_inst *inst;
+	u64 total = 0;
+
+	lockdep_assert_held(&core->lock);
+
+	list_for_each_entry(inst, &core->instances, list) {
+		u32 mbs_per_sec = load_per_instance(inst);
+		u64 cycles;
+
+		if (!mbs_per_sec)
+			continue;
+
+		cycles = (u64)mbs_per_sec * cycles_per_mb(inst);
+		/* 21 / 20 is overhead factor */
+		cycles += div_u64(cycles, 20);
+		total += max_t(u64, cycles, res->min_session_freq);
+	}
+
+	/* The rates are in descending order */
+	while (i && res->freq_tbl[i].freq < total)
+		i--;
+
+	return res->freq_tbl[i].freq;
+}
+
 static int load_scale_v1(struct venus_inst *inst)
 {
 	struct venus_core *core = inst->core;
 	const struct freq_tbl *table = core->res->freq_tbl;
 	unsigned int num_rows = core->res->freq_tbl_size;
-	unsigned long freq = table[0].freq;
 	struct device *dev = core->dev;
+	unsigned long freq;
 	u32 mbs_per_sec;
 	unsigned int i;
 	int ret = 0;
@@ -276,6 +327,12 @@ static int load_scale_v1(struct venus_inst *inst)
 		dev_warn(dev, "HW is overloaded, needed: %d max: %d\n",
 			 mbs_per_sec, core->res->max_load);
 
+	if (core->res->cycles_tbl) {
+		freq = cycles_to_freq(core);
+		goto set_freq;
+	}
+
+	freq = table[0].freq;
 	if (!mbs_per_sec && num_rows > 1) {
 		freq = table[num_rows - 1].freq;
 		goto set_freq;
@@ -317,12 +374,23 @@ static int vcodec_domains_get_v1(struct venus_core *core)
 		.num_pd_names = res->vcodec_pmdomains_num,
 		.pd_flags = PD_FLAG_NO_DEV_LINK,
 	};
+	const struct dev_pm_domain_attach_data opp_pd_data = {
+		.pd_names = res->opp_pmdomain,
+		.num_pd_names = res->opp_pmdomain_num,
+		.pd_flags = PD_FLAG_DEV_LINK_ON | PD_FLAG_REQUIRED_OPP,
+	};
+	int ret;
 
 	if (!res->vcodec_pmdomains)
 		return 0;
 
-	return devm_pm_domain_attach_list(dev, &vcodec_data,
-					  &core->pmdomains);
+	ret = devm_pm_domain_attach_list(dev, &vcodec_data, &core->pmdomains);
+	if (ret < 0 || !res->opp_pmdomain)
+		return ret;
+
+	/* Attach the power domain for setting performance state */
+	return devm_pm_domain_attach_list(dev, &opp_pd_data,
+					  &core->opp_pmdomain);
 }
 
 static int core_get_v1(struct venus_core *core)
@@ -343,7 +411,13 @@ static int core_get_v1(struct venus_core *core)
 	if (ret)
 		return ret;
 
-	if (!res->vcodec_pmdomains)
+	if (res->opp_pmdomain) {
+		ret = devm_pm_opp_of_add_table(dev);
+		if (ret)
+			return dev_err_probe(dev, ret, "invalid OPP table\n");
+	}
+
+	if (!res->vcodec_pmdomains || !res->vcodec_clks[0])
 		return 0;
 
 	ret = vcodec_clks_get(core, dev, core->vcodec_clks,
@@ -420,6 +494,18 @@ static void core_put_v1(struct venus_core *core)
 {
 }
 
+/* Set the lowest rate, together with the performance state it requires */
+static int core_set_idle_rate(struct venus_core *core)
+{
+	const struct venus_resources *res = core->res;
+
+	if (!core->opp_pmdomain)
+		return 0;
+
+	return dev_pm_opp_set_rate(core->dev,
+				   res->freq_tbl[res->freq_tbl_size - 1].freq);
+}
+
 static int core_power_v1(struct venus_core *core, int on)
 {
 	int ret = 0;
@@ -429,9 +515,13 @@ static int core_power_v1(struct venus_core *core, int on)
 		if (ret)
 			return ret;
 
-		ret = core_clks_enable(core);
+		ret = core_set_idle_rate(core);
 		if (ret)
 			goto fail_pmdomains;
+
+		ret = core_clks_enable(core);
+		if (ret)
+			goto fail_opp;
 
 		if (!core->res->vcodec_pmdomains)
 			return 0;
@@ -449,7 +539,12 @@ static int core_power_v1(struct venus_core *core, int on)
 			vcodec_domains_set_hw(core, false);
 			vcodec_clks_disable(core, core->vcodec_clks);
 		}
+		/* The clocks are enabled at this rate on the next resume */
+		core_set_idle_rate(core);
 		core_clks_disable(core);
+		/* Drop the performance state vote */
+		if (core->opp_pmdomain)
+			dev_pm_opp_set_rate(core->dev, 0);
 		vcodec_domains_disable(core);
 	}
 
@@ -459,6 +554,9 @@ fail_vcodec_clks:
 	vcodec_clks_disable(core, core->vcodec_clks);
 fail_core_clks:
 	core_clks_disable(core);
+fail_opp:
+	if (core->opp_pmdomain)
+		dev_pm_opp_set_rate(core->dev, 0);
 fail_pmdomains:
 	vcodec_domains_disable(core);
 	return ret;
@@ -475,6 +573,10 @@ static void
 vcodec_control_v3(struct venus_core *core, u32 session_type, bool enable)
 {
 	void __iomem *ctrl;
+
+	/* Never hand the vcodec power control over to the hardware */
+	if (core->res->sw_power_collapse)
+		enable = true;
 
 	if (session_type == VIDC_SESSION_TYPE_DEC)
 		ctrl = core->wrapper_base + WRAPPER_VDEC_VCODEC_POWER_CONTROL;

@@ -518,7 +518,7 @@ static int venus_probe(struct platform_device *pdev)
 
 	ret = venus_firmware_init(core);
 	if (ret)
-		goto err_runtime_disable;
+		goto err_power_off;
 
 	ret = venus_boot(core);
 	if (ret)
@@ -578,6 +578,9 @@ err_venus_shutdown:
 	venus_shutdown(core);
 err_firmware_deinit:
 	venus_firmware_deinit(core);
+err_power_off:
+	if (core->pm_ops->core_power)
+		core->pm_ops->core_power(core, POWER_OFF);
 err_runtime_disable:
 	pm_runtime_put_noidle(dev);
 	pm_runtime_disable(dev);
@@ -716,7 +719,11 @@ static __maybe_unused int venus_runtime_resume(struct device *dev)
 			return ret;
 	}
 
-	return hfi_core_resume(core, false);
+	ret = hfi_core_resume(core, false);
+	if (ret && pm_ops->core_power)
+		pm_ops->core_power(core, POWER_OFF);
+
+	return ret;
 }
 
 static const struct dev_pm_ops venus_pm_ops = {
@@ -1014,9 +1021,30 @@ static const struct reg_val msm8953_reg_preset[] = {
 	{ 0x80124, 0x00000003 },
 };
 
+/* The load is not used, see msm8953_cycles_table */
+static const struct freq_tbl msm8953_freq_table[] = {
+	{ 0, 465000000 },
+	{ 0, 400000000 },
+	{ 0, 360000000 },
+	{ 0, 310000000 },
+	{ 0, 228570000 },
+	{ 0, 114290000 },
+};
+
+/* The first match is used */
+static const struct codec_cycles msm8953_cycles_table[] = {
+	{ VIDC_SESSION_TYPE_ENC, 0, 863 },
+	{ VIDC_SESSION_TYPE_DEC, V4L2_PIX_FMT_HEVC, 400 },
+	{ VIDC_SESSION_TYPE_DEC, 0, 355 },
+};
+
 static const struct venus_resources msm8953_res = {
-	.freq_tbl = sdm660_freq_table, /* FIXME */
-	.freq_tbl_size = ARRAY_SIZE(sdm660_freq_table),
+	.freq_tbl = msm8953_freq_table,
+	.freq_tbl_size = ARRAY_SIZE(msm8953_freq_table),
+	.cycles_tbl = msm8953_cycles_table,
+	.cycles_tbl_size = ARRAY_SIZE(msm8953_cycles_table),
+	/* Enough to decode 1080p60 if userspace does not set the frame rate */
+	.min_session_freq = 228570000,
 	.reg_tbl = msm8953_reg_preset,
 	.reg_tbl_size = ARRAY_SIZE(msm8953_reg_preset),
 	.bw_tbl_enc = sdm660_bw_table_enc,
@@ -1028,6 +1056,10 @@ static const struct venus_resources msm8953_res = {
 	.vcodec0_clks = { "vcodec0_core" },
 	.vcodec1_clks = { "vcodec0_core" },
 	.vcodec_clks_num = 1,
+	.vcodec_pmdomains = (const char *[]) { "venus" },
+	.vcodec_pmdomains_num = 1,
+	.opp_pmdomain = (const char *[]) { "cx" },
+	.opp_pmdomain_num = 1,
 	.vcodec_num = 1,
 	.max_load = 1036800,
 	.hfi_version = HFI_VERSION_3XX,
@@ -1041,6 +1073,8 @@ static const struct venus_resources msm8953_res = {
 	.dma_mask = 0xddc00000 - 1,
 	.fwname = "venus.mdt", /* FIXME */
 	.keep_dec_powered_while_streaming = true,
+	.keep_enc_powered_while_streaming = true,
+	.sw_power_collapse = true,
 };
 
 static const struct freq_tbl sc7180_freq_table[] = {
