@@ -915,7 +915,16 @@ static void sdhci_msm_hc_select_mode(struct sdhci_host *host)
 {
 	struct mmc_ios ios = host->mmc->ios;
 
-	if (ios.timing == MMC_TIMING_MMC_HS400 ||
+	/*
+	 * HS400 at 100 MHz or less is transient: mmc_select_hs400() sets the
+	 * timing before it raises the clock, and mmc_hs400_to_hs200() (re-tune)
+	 * lowers the clock before its first switch command, which must get a
+	 * response. sdhci_msm_set_uhs_signaling() turns the DLL off there, so
+	 * the HS400 input path, which samples through the DLL, must not stay
+	 * selected either: use the default (feedback clock) path.
+	 */
+	if ((ios.timing == MMC_TIMING_MMC_HS400 &&
+	     ios.clock > CORE_FREQ_100MHZ) ||
 	    host->flags & SDHCI_HS400_TUNING)
 		msm_hc_select_hs400(host);
 	else
