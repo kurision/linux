@@ -6,10 +6,10 @@
 
 #include <dt-bindings/input/qcom,spmi-haptics.h>
 
-#include <linux/atomic.h>
 #include <linux/bits.h>
 #include <linux/bitfield.h>
 #include <linux/errno.h>
+#include <linux/hrtimer.h>
 #include <linux/input.h>
 #include <linux/interrupt.h>
 #include <linux/kernel.h>
@@ -23,7 +23,7 @@
 #include <linux/slab.h>
 #include <linux/time.h>
 #include <linux/types.h>
-
+#include <linux/workqueue.h>
 
 #define HAP_STATUS_1_REG		0x0A
 #define HAP_BUSY_BIT			BIT(1)
@@ -125,6 +125,9 @@
 
 #define AUTO_RES_ERR_POLL_TIME_NS	(20 * NSEC_PER_MSEC)
 #define HAPTICS_BACK_EMF_DELAY_US	20000
+/* Time for the four brake pulses before the module is switched off */
+#define HAP_BRAKE_TIME_MS		30
+#define HAP_OVERDRIVE_MAX_MS		15
 
 #define HAP_BRAKE_PAT_LEN		4
 #define HAP_WAVE_SAMP_LEN		8
@@ -148,8 +151,13 @@ enum hap_play_control {
  * @regmap: Register map for the hardware block.
  * @input_dev: The input device used to receive events.
  * @work: Work struct to play effects.
+ * @timer: Runs @work again at the end of the overdrive or of the brake.
  * @base: Base address of the regmap.
- * @active: Atomic value used to track if haptics are currently playing.
+ * @playing: The motor is being driven. Protected by @play_lock.
+ * @enabled: The module is on. Protected by @play_lock.
+ * @shutdown: The system is going down, stay off. Protected by @play_lock.
+ * @stopped: Closed or suspended, do not play. Protected by @play_lock.
+ * @step_end: When the overdrive or the brake ends. Protected by @play_lock.
  * @play_irq: Fired to load the next wave pattern.
  * @sc_irq: Short circuit irq.
  * @last_sc_time: Time since the short circuit IRQ last fired.
@@ -158,8 +166,10 @@ enum hap_play_control {
  * @wave_shape: The shape of the waves to use (sine or square).
  * @play_mode: The play mode to use (direct, buffer, pwm, audio).
  * @auto_res_mode: The auto resonance mode (none, zxd, qwd, max_qwd, zxd_eop)
- * @magnitude: The strength we should be playing at.
+ * @magnitude: The strength we should be playing at, 0 to 255, 0 to stop.
  * @vmax: Max voltage to use when playing.
+ * @overdrive_mv: Voltage to start an ERM with, 0 for none.
+ * @overdrive_ms: How long at full strength; shorter for weaker effects.
  * @current_limit: The current limit for this hardware (400mA or 800mA).
  * @play_wave_rate: The wave rate to use for this hardware.
  * @wave_samp: The array of wave samples to write for buffer mode.
@@ -171,9 +181,14 @@ struct spmi_haptics {
 	struct regmap *regmap;
 	struct input_dev *haptics_input_dev;
 	struct work_struct work;
+	struct hrtimer timer;
 	u32 base;
 
-	atomic_t active;
+	bool playing;
+	bool enabled;
+	bool stopped;
+	bool shutdown;
+	ktime_t step_end;
 
 	int play_irq;
 	int sc_irq;
@@ -186,6 +201,8 @@ struct spmi_haptics {
 	u8 auto_res_mode;
 	int magnitude;
 	u32 vmax;
+	u32 overdrive_mv;
+	u32 overdrive_ms;
 	u32 current_limit;
 	u32 play_wave_rate;
 
@@ -493,6 +510,8 @@ static irqreturn_t spmi_haptics_sc_irq_handler(int irq, void *data)
 	s64 sc_delta_time_us;
 	ktime_t temp;
 
+	guard(mutex)(&haptics->play_lock);
+
 	ret = spmi_haptics_read(haptics, haptics->base + HAP_STATUS_1_REG, &val, 1);
 	if (ret < 0)
 		return IRQ_HANDLED;
@@ -520,8 +539,12 @@ static irqreturn_t spmi_haptics_sc_irq_handler(int irq, void *data)
 	if (haptics->sc_count > SC_MAX_COUNT) {
 		dev_crit(haptics->dev, "Short circuit persists, disabling haptics\n");
 		ret = spmi_haptics_module_enable(haptics, false);
-		if (ret < 0)
+		if (ret < 0) {
 			dev_err(haptics->dev, "Error disabling module, rc=%d\n", ret);
+		} else {
+			haptics->playing = false;
+			haptics->enabled = false;
+		}
 	}
 
 	return IRQ_HANDLED;
@@ -642,99 +665,166 @@ static int spmi_haptics_init(struct spmi_haptics *haptics)
 	return 0;
 }
 
-/**
- * spmi_haptics_enable - handler to start/stop vibration
- * @haptics: pointer to haptics struct
- * @enable: state to set
- * Returns: 0 on success, < 0 on failure
- */
-static int spmi_haptics_enable(struct spmi_haptics *haptics)
+/* Wait for the next step of spmi_haptics_work(). Called with @play_lock held. */
+static void spmi_haptics_next_step(struct spmi_haptics *haptics, u32 ms)
 {
-	int ret;
-
-	mutex_lock(&haptics->play_lock);
-	if (haptics->sc_count > SC_MAX_COUNT) {
-		dev_err(haptics->dev, "Can't play while in short circuit");
-		ret = -1;
-		goto out;
-	}
-	ret = spmi_haptics_set_auto_res(haptics, false);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error disabling auto_res, ret=%d\n", ret);
-		goto out;
-	}
-
-	ret = spmi_haptics_module_enable(haptics, true);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error enabling module, ret=%d\n", ret);
-		goto out;
-	}
-
-	ret = spmi_haptics_write_play_control(haptics, HAP_PLAY);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error enabling play, ret=%d\n", ret);
-		goto out;
-	}
-
-	ret = spmi_haptics_set_auto_res(haptics, true);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error enabling auto_res, ret=%d\n", ret);
-		goto out;
-	}
-
-out:
-	mutex_unlock(&haptics->play_lock);
-	return ret;
+	haptics->step_end = ktime_add_ms(ktime_get(), ms);
+	hrtimer_start(&haptics->timer, ms_to_ktime(ms), HRTIMER_MODE_REL);
 }
 
-/**
- * spmi_haptics_enable - handler to start/stop vibration
- * @haptics: pointer to haptics struct
- * @enable: state to set
- * Returns: 0 on success, < 0 on failure
+static int spmi_haptics_start(struct spmi_haptics *haptics)
+{
+	int ret;
+
+	ret = spmi_haptics_set_auto_res(haptics, false);
+	if (ret < 0)
+		return ret;
+
+	/* Set first: after an error the module may be on */
+	haptics->enabled = true;
+	ret = spmi_haptics_module_enable(haptics, true);
+	if (ret < 0)
+		return ret;
+
+	haptics->playing = true;
+	ret = spmi_haptics_write_play_control(haptics, HAP_PLAY);
+	if (ret < 0)
+		return ret;
+
+	return spmi_haptics_set_auto_res(haptics, true);
+}
+
+/*
+ * Stop at once, without a brake. The state only changes when the writes worked,
+ * so that a later stop tries again. Called with @play_lock held.
  */
-static int spmi_haptics_disable(struct spmi_haptics *haptics)
+static int spmi_haptics_force_off(struct spmi_haptics *haptics)
+{
+	int ret, ret2;
+
+	ret = spmi_haptics_write_play_control(haptics, HAP_STOP);
+	if (!ret)
+		haptics->playing = false;
+
+	ret2 = spmi_haptics_module_enable(haptics, false);
+	if (!ret2) {
+		haptics->playing = false;
+		haptics->enabled = false;
+	}
+
+	/* The motor stands still if either of the two worked */
+	return ret2 ? ret : 0;
+}
+
+/* Turn the motor off and wait until nothing can turn it on again. */
+static int spmi_haptics_off(struct spmi_haptics *haptics)
 {
 	int ret;
 
 	mutex_lock(&haptics->play_lock);
-
-	ret = spmi_haptics_write_play_control(haptics, HAP_STOP);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error disabling play, ret=%d\n", ret);
-		goto out;
-	}
-
-	ret = spmi_haptics_module_enable(haptics, false);
-	if (ret < 0) {
-		dev_err(haptics->dev, "Error disabling module, ret=%d\n", ret);
-		goto out;
-	}
-
-out:
+	haptics->stopped = true;
+	WRITE_ONCE(haptics->magnitude, 0);
+	ret = spmi_haptics_force_off(haptics);
 	mutex_unlock(&haptics->play_lock);
+
+	/* The work does not start the timer any more, the timer queues the work */
+	hrtimer_cancel(&haptics->timer);
+	cancel_work_sync(&haptics->work);
+
 	return ret;
 }
 
 /*
- * Threaded function to update the haptics state.
+ * Threaded function to update the haptics state. A motor with a rotating mass
+ * needs tens of milliseconds to get up to speed, so it can be started with a
+ * short overdrive. After a stop the module stays on until the hardware has
+ * played the brake pattern.
  */
 static void spmi_haptics_work(struct work_struct *work)
 {
 	struct spmi_haptics *haptics = container_of(work, struct spmi_haptics, work);
+	u32 vmax_mv, ms = 0;
+	int magnitude;
+	bool step_done;
+	int ret = 0;
 
-	int ret;
-	bool enable;
+	mutex_lock(&haptics->play_lock);
 
-	enable = atomic_read(&haptics->active);
-	dev_dbg(haptics->dev, "%s: state: %d\n", __func__, enable);
+	if (haptics->stopped)
+		goto out;
 
-	if (enable)
-		ret = spmi_haptics_enable(haptics);
-	else
-		ret = spmi_haptics_disable(haptics);
-	if (ret < 0)
-		dev_err(haptics->dev, "Error setting haptics, ret=%d", ret);
+	magnitude = READ_ONCE(haptics->magnitude);
+	step_done = ktime_compare(ktime_get(), haptics->step_end) >= 0;
+
+	if (magnitude) {
+		if (haptics->sc_count > SC_MAX_COUNT) {
+			dev_err_ratelimited(haptics->dev, "Can't play while in short circuit\n");
+			goto out;
+		}
+
+		vmax_mv = haptics->vmax > HAP_VMAX_MIN_MV ?
+			  (haptics->vmax - HAP_VMAX_MIN_MV) * magnitude / 255 : 0;
+		vmax_mv += HAP_VMAX_MIN_MV;
+
+		if (!haptics->playing) {
+			/*
+			 * No overdrive while the motor still turns from the last
+			 * effect, so that quick repeats do not add up to it.
+			 */
+			if (!haptics->enabled && haptics->overdrive_mv > vmax_mv)
+				ms = haptics->overdrive_ms * magnitude / 255;
+
+			ret = spmi_haptics_write_vmax(haptics,
+						      ms ? haptics->overdrive_mv : vmax_mv);
+			if (!ret)
+				ret = spmi_haptics_start(haptics);
+			if (!ret && ms)
+				spmi_haptics_next_step(haptics, ms);
+			else
+				haptics->step_end = 0;
+		} else if (step_done) {
+			ret = spmi_haptics_write_vmax(haptics, vmax_mv);
+		}
+	} else if (haptics->playing) {
+		ret = spmi_haptics_write_play_control(haptics, HAP_STOP);
+		if (!ret) {
+			haptics->playing = false;
+			spmi_haptics_next_step(haptics, HAP_BRAKE_TIME_MS);
+		}
+	} else if (haptics->enabled && step_done) {
+		ret = spmi_haptics_module_enable(haptics, false);
+		if (!ret)
+			haptics->enabled = false;
+	}
+
+	if (ret < 0) {
+		dev_err_ratelimited(haptics->dev, "Error setting haptics, ret=%d\n", ret);
+		ret = spmi_haptics_force_off(haptics);
+		if (ret)
+			dev_err_ratelimited(haptics->dev, "Can't stop haptics, ret=%d\n", ret);
+	}
+out:
+	mutex_unlock(&haptics->play_lock);
+}
+
+static enum hrtimer_restart spmi_haptics_timer(struct hrtimer *timer)
+{
+	struct spmi_haptics *haptics = container_of(timer, struct spmi_haptics, timer);
+
+	queue_work(system_highpri_wq, &haptics->work);
+
+	return HRTIMER_NORESTART;
+}
+
+static int spmi_haptics_open(struct input_dev *dev)
+{
+	struct spmi_haptics *haptics = input_get_drvdata(dev);
+
+	guard(mutex)(&haptics->play_lock);
+	WRITE_ONCE(haptics->magnitude, 0);
+	haptics->stopped = haptics->shutdown;
+
+	return 0;
 }
 
 /**
@@ -745,13 +835,7 @@ static void spmi_haptics_work(struct work_struct *work)
  */
 static void spmi_haptics_close(struct input_dev *dev)
 {
-	struct spmi_haptics *haptics = input_get_drvdata(dev);
-
-	cancel_work_sync(&haptics->work);
-	if (atomic_read(&haptics->active)) {
-		atomic_set(&haptics->active, 0);
-		schedule_work(&haptics->work);
-	}
+	spmi_haptics_off(input_get_drvdata(dev));
 }
 
 /**
@@ -764,36 +848,19 @@ static void spmi_haptics_close(struct input_dev *dev)
 static int spmi_haptics_play_effect(struct input_dev *dev, void *data,
 					struct ff_effect *effect)
 {
-	int ret = 0;
 	struct spmi_haptics *haptics = input_get_drvdata(dev);
-	u32 vmax_mv;
+	int magnitude;
 
 	dev_dbg(haptics->dev, "%s: Rumbling with strong: %d and weak: %d", __func__,
 		effect->u.rumble.strong_magnitude, effect->u.rumble.weak_magnitude);
 
-	haptics->magnitude = effect->u.rumble.strong_magnitude >> 8;
-	if (!haptics->magnitude)
-		haptics->magnitude = effect->u.rumble.weak_magnitude >> 10;
+	magnitude = effect->u.rumble.strong_magnitude >> 8;
+	if (!magnitude)
+		magnitude = effect->u.rumble.weak_magnitude >> 10;
 
-	if (!haptics->magnitude) {
-		atomic_set(&haptics->active, 0);
-		goto end;
-	}
-
-	atomic_set(&haptics->active, 1);
-
-	vmax_mv = ((haptics->vmax - HAP_VMAX_MIN_MV) * haptics->magnitude) / 100 +
-					HAP_VMAX_MIN_MV;
-
-	dev_dbg(haptics->dev, "%s: magnitude: %d, vmax: %d", __func__,
-		haptics->magnitude, vmax_mv);
-
-	ret = spmi_haptics_write_vmax(haptics, vmax_mv);
-	if (ret < 0)
-		return ret;
-
-end:
-	schedule_work(&haptics->work);
+	/* Called with interrupts off: the registers are written from the work */
+	WRITE_ONCE(haptics->magnitude, magnitude);
+	queue_work(system_highpri_wq, &haptics->work);
 
 	return 0;
 }
@@ -818,6 +885,13 @@ static int spmi_haptics_probe(struct platform_device *pdev)
 	node = pdev->dev.of_node;
 
 	haptics->dev = &pdev->dev;
+	haptics->stopped = true;
+	ret = devm_mutex_init(&pdev->dev, &haptics->play_lock);
+	if (ret)
+		return ret;
+	INIT_WORK(&haptics->work, spmi_haptics_work);
+	hrtimer_setup(&haptics->timer, spmi_haptics_timer, CLOCK_MONOTONIC,
+		      HRTIMER_MODE_REL);
 
 	ret = of_property_read_u32(node, "reg", &haptics->base);
 	if (ret < 0) {
@@ -869,6 +943,16 @@ static int spmi_haptics_probe(struct platform_device *pdev)
 	} else if (ret != -EINVAL) {
 		dev_err(haptics->dev, "Unable to read vmax ret=%d\n", ret);
 		goto register_fail;
+	}
+
+	/* Only useful for a rotating mass, and off unless the board asks for it */
+	if (haptics->actuator_type == HAP_TYPE_ERM) {
+		of_property_read_u32(node, "qcom,overdrive-millivolt",
+				     &haptics->overdrive_mv);
+		of_property_read_u32(node, "qcom,overdrive-ms",
+				     &haptics->overdrive_ms);
+		haptics->overdrive_mv = min(haptics->overdrive_mv, HAP_VMAX_MAX_MV);
+		haptics->overdrive_ms = min(haptics->overdrive_ms, HAP_OVERDRIVE_MAX_MS);
 	}
 
 	haptics->auto_res_mode = HAP_AUTO_RES_ZXD_EOP;
@@ -932,11 +1016,11 @@ static int spmi_haptics_probe(struct platform_device *pdev)
 	if (!input_dev)
 		return -ENOMEM;
 
-	INIT_WORK(&haptics->work, spmi_haptics_work);
 	haptics->haptics_input_dev = input_dev;
 
 	input_dev->name = "spmi_haptics";
 	input_dev->id.version = 1;
+	input_dev->open = spmi_haptics_open;
 	input_dev->close = spmi_haptics_close;
 	input_set_drvdata(input_dev, haptics);
 	// Figure out how to make this FF_PERIODIC
@@ -960,39 +1044,56 @@ static int spmi_haptics_probe(struct platform_device *pdev)
 
 register_fail:
 	cancel_work_sync(&haptics->work);
-	mutex_destroy(&haptics->play_lock);
 
 	return ret;
+}
+
+static int __maybe_unused spmi_haptics_resume(struct device *dev)
+{
+	struct spmi_haptics *haptics = dev_get_drvdata(dev);
+	struct input_dev *input_dev = haptics->haptics_input_dev;
+
+	guard(mutex)(&input_dev->mutex);
+	if (input_device_enabled(input_dev))
+		spmi_haptics_open(input_dev);
+
+	return 0;
 }
 
 static int __maybe_unused spmi_haptics_suspend(struct device *dev)
 {
 	struct spmi_haptics *haptics = dev_get_drvdata(dev);
 
-	cancel_work_sync(&haptics->work);
-	spmi_haptics_disable(haptics);
+	int ret;
 
-	return 0;
+	ret = spmi_haptics_off(haptics);
+	/* Not suspended after an error, so there is no resume */
+	if (ret)
+		spmi_haptics_resume(dev);
+
+	return ret;
 }
 
-static SIMPLE_DEV_PM_OPS(spmi_haptics_pm_ops, spmi_haptics_suspend, NULL);
+static SIMPLE_DEV_PM_OPS(spmi_haptics_pm_ops, spmi_haptics_suspend, spmi_haptics_resume);
 
 static void spmi_haptics_remove(struct platform_device *pdev)
 {
 	struct spmi_haptics *haptics = dev_get_drvdata(&pdev->dev);
 
-	cancel_work_sync(&haptics->work);
-	mutex_destroy(&haptics->play_lock);
 	input_unregister_device(haptics->haptics_input_dev);
+	disable_irq(haptics->sc_irq);
+	spmi_haptics_off(haptics);
 }
 
 static void spmi_haptics_shutdown(struct platform_device *pdev)
 {
 	struct spmi_haptics *haptics = dev_get_drvdata(&pdev->dev);
 
-	cancel_work_sync(&haptics->work);
+	mutex_lock(&haptics->play_lock);
+	haptics->shutdown = true;
+	mutex_unlock(&haptics->play_lock);
 
-	spmi_haptics_disable(haptics);
+	spmi_haptics_off(haptics);
 }
 
 static const struct of_device_id spmi_haptics_match_table[] = {
