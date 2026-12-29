@@ -2727,6 +2727,7 @@ static int dwc3_gadget_run_stop(struct dwc3 *dwc, int is_on)
 		reg &= ~DWC3_DCTL_RUN_STOP;
 
 		dwc->pullups_connected = false;
+		__pm_relax(dwc->gadget_ws);
 	}
 
 	dwc3_pre_run_stop(dwc, is_on);
@@ -4652,6 +4653,26 @@ static void dwc3_process_event_entry(struct dwc3 *dwc,
 		dev_err(dwc->dev, "UNKNOWN IRQ type %d\n", event->raw);
 }
 
+/*
+ * System sleep disconnects the gadget. Stay awake while a host uses it, that
+ * is, while it is configured and the bus is not suspended: a charger never
+ * configures it, a sleeping host or a pulled cable suspends the bus.
+ */
+static void dwc3_gadget_update_wakeup_source(struct dwc3 *dwc)
+{
+	bool suspended = dwc->suspended;
+
+	/* These report a suspended bus as a link state change only. */
+	if (DWC3_VER_IS_PRIOR(DWC3, 250A))
+		suspended |= dwc->link_state == DWC3_LINK_STATE_U3;
+
+	if (dwc->gadget->state == USB_STATE_CONFIGURED && !suspended &&
+	    dwc->pullups_connected)
+		__pm_stay_awake(dwc->gadget_ws);
+	else
+		__pm_relax(dwc->gadget_ws);
+}
+
 static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
 {
 	struct dwc3 *dwc = evt->dwc;
@@ -4682,6 +4703,8 @@ static irqreturn_t dwc3_process_event_buf(struct dwc3_event_buffer *evt)
 		evt->lpos = (evt->lpos + 4) % evt->length;
 		left -= 4;
 	}
+
+	dwc3_gadget_update_wakeup_source(dwc);
 
 	evt->count = 0;
 	ret = IRQ_HANDLED;
@@ -4980,6 +5003,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	if (ret)
 		goto err4;
 
+	dwc->gadget_ws = wakeup_source_register(dwc->dev, "usb-gadget");
+
 	ret = usb_add_gadget(dwc->gadget);
 	if (ret) {
 		dev_err(dwc->dev, "failed to add gadget\n");
@@ -4998,6 +5023,8 @@ int dwc3_gadget_init(struct dwc3 *dwc)
 	return 0;
 
 err5:
+	wakeup_source_unregister(dwc->gadget_ws);
+	dwc->gadget_ws = NULL;
 	dwc3_gadget_free_endpoints(dwc);
 err4:
 	usb_put_gadget(dwc->gadget);
@@ -5028,6 +5055,8 @@ void dwc3_gadget_exit(struct dwc3 *dwc)
 	cancel_work_sync(&dwc->err_recovery_work);
 	dwc3_enable_susphy(dwc, true);
 	usb_del_gadget(dwc->gadget);
+	wakeup_source_unregister(dwc->gadget_ws);
+	dwc->gadget_ws = NULL;
 	dwc3_gadget_free_endpoints(dwc);
 	usb_put_gadget(dwc->gadget);
 	dma_free_coherent(dwc->sysdev, DWC3_BOUNCE_SIZE, dwc->bounce,

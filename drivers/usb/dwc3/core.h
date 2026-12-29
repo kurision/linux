@@ -1031,6 +1031,7 @@ struct dwc3_glue_ops {
  * @ev_buf: struct dwc3_event_buffer pointer
  * @eps: endpoint array
  * @gadget: device side representation of the peripheral controller
+ * @gadget_ws: keeps the system awake while a host uses the gadget
  * @gadget_driver: pointer to the gadget driver
  * @glue_ops: Vendor callbacks for flattened device implementations.
  * @bus_clk: clock for accessing the registers
@@ -1233,6 +1234,7 @@ struct dwc3 {
 	struct dwc3_ep		*eps[DWC3_ENDPOINTS_NUM];
 
 	struct usb_gadget	*gadget;
+	struct wakeup_source	*gadget_ws;
 	struct usb_gadget_driver *gadget_driver;
 
 	const struct dwc3_glue_ops	*glue_ops;
