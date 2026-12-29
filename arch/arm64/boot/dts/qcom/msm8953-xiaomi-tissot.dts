@@ -5,21 +5,57 @@
  */
 /dts-v1/;
 
-#include "msm8953.dtsi"
-#include "pm8953.dtsi"
-#include "pmi8950.dtsi"
-#include <dt-bindings/leds/common.h>
+#include "msm8953-xiaomi-common.dtsi"
 
 /delete-node/ &adsp_fw_mem;
 /delete-node/ &qseecom_mem;
 /delete-node/ &wcnss_fw_mem;
 
+/* Decrease the size */
+&cont_splash_mem {
+	reg = <0x0 0x90001000 0x0 (1080 * 1920 * 3)>;
+};
+
 / {
 	model = "Xiaomi Mi A1";
 	compatible = "xiaomi,tissot", "qcom,msm8953";
-	chassis-type = "handset";
-	qcom,msm-id = <293 0>;
 	qcom,board-id = <0x1000b 0x00>;
+
+	headphones_amp: analog-amplifier {
+		compatible = "simple-audio-amplifier";
+		enable-gpios = <&tlmm 141 GPIO_ACTIVE_HIGH>;
+
+		pinctrl-names = "default";
+		pinctrl-0 = <&headphones_amp_default>;
+
+		sound-name-prefix = "Headphones Amp";
+	};
+
+	chosen {
+		#address-cells = <2>;
+		#size-cells = <2>;
+		ranges;
+
+		framebuffer@90001000 {
+			compatible = "simple-framebuffer";
+			reg = <0 0x90001000 0 (1920 * 1080 * 3)>;
+
+			width = <1080>;
+			height = <1920>;
+			stride = <(1080 * 3)>;
+			format = "r8g8b8";
+
+			power-domains = <&gcc MDSS_GDSC>;
+
+			clocks = <&gcc GCC_MDSS_AHB_CLK>,
+				 <&gcc GCC_MDSS_AXI_CLK>,
+				 <&gcc GCC_MDSS_VSYNC_CLK>,
+				 <&gcc GCC_MDSS_MDP_CLK>,
+				 <&gcc GCC_MDSS_BYTE0_CLK>,
+				 <&gcc GCC_MDSS_PCLK0_CLK>,
+				 <&gcc GCC_MDSS_ESC0_CLK>;
+		};
+	};
 
 	gpio-keys {
 		compatible = "gpio-keys";
@@ -33,12 +69,6 @@
 			linux,input-type = <EV_SW>;
 			linux,code = <SW_LID>;
 			linux,can-disable;
-		};
-
-		key-volume-up {
-			label = "Volume Up";
-			gpios = <&tlmm 85 GPIO_ACTIVE_LOW>;
-			linux,code = <KEY_VOLUMEUP>;
 		};
 	};
 
@@ -68,228 +98,293 @@
 		};
 	};
 
-	vph_pwr: vph-pwr-regulator {
+	/* Switch between the L22 rail and the rear camera */
+	cam_rear_vana: regulator-cam-rear-vana {
 		compatible = "regulator-fixed";
-		regulator-name = "vph_pwr";
-		regulator-always-on;
-		regulator-boot-on;
-	};
-};
-
-&hsusb_phy {
-	vdd-supply = <&pm8953_l3>;
-	vdda-pll-supply = <&pm8953_l7>;
-	vdda-phy-dpdm-supply = <&pm8953_l13>;
-
-	status = "okay";
-};
-
-&i2c_2 {
-	status = "okay";
-
-	max98927_codec: audio-codec@3a {
-		compatible = "maxim,max98927";
-		reg = <0x3a>;
-
-		reset-gpios = <&tlmm 86 GPIO_ACTIVE_LOW>;
-
-		vmon-slot-no = <1>;
-		imon-slot-no = <1>;
-
-		#sound-dai-cells = <0>;
+		regulator-name = "cam_rear_vana";
+		gpio = <&tlmm 62 GPIO_ACTIVE_HIGH>;
+		enable-active-high;
+		vin-supply = <&pm8953_l22>;
 	};
 
-	led-controller@45 {
-		compatible = "awinic,aw2013";
-		reg = <0x45>;
-
-		vcc-supply = <&pm8953_l10>;
-		vio-supply = <&pm8953_l5>;
-
+	i2c-sensors {
+		compatible = "i2c-gpio";
+		sda-gpios = <&tlmm 14 (GPIO_ACTIVE_HIGH|GPIO_OPEN_DRAIN)>;
+		scl-gpios = <&tlmm 15 (GPIO_ACTIVE_HIGH|GPIO_OPEN_DRAIN)>;
+		i2c-gpio,delay-us = <2>; /* ~100 kHz */
 		#address-cells = <1>;
 		#size-cells = <0>;
 
-		led@0 {
-			reg = <0>;
-			led-max-microamp = <5000>;
-			function = LED_FUNCTION_INDICATOR;
-			color = <LED_COLOR_ID_WHITE>;
+		ak09918: magnetometer@c {
+			compatible = "asahi-kasei,ak09918";
+			reg = <0x0c>;
+
+			vdd-supply = <&pm8953_l10>;
+			vid-supply = <&pm8953_l6>;
+		};
+
+		ltr579: light@53 {
+			compatible = "liteon,ltr579";
+			reg = <0x53>;
+
+			vdd-supply = <&pm8953_l10>;
+			vid-supply = <&pm8953_l6>;
+		};
+
+		bmi120: imu@68 {
+			compatible = "bosch,bmi120";
+			reg = <0x68>;
+
+			vdd-supply = <&pm8953_l10>;
+			vddio-supply = <&pm8953_l6>;
+
+			mount-matrix = "0", "1", "0",
+					"1", "0", "0",
+					"0", "0", "1";
 		};
 	};
 };
 
-&i2c_3 {
+&aw2013_led {
 	status = "okay";
+};
 
-	touchscreen@38 {
-		compatible = "edt,edt-ft5406";
-		reg = <0x38>;
+&battery {
+	charge-full-design-microamp-hours = <3080000>;
+	constant-charge-current-max-microamp = <1000000>;
+	voltage-min-design-microvolt = <3400000>;
+	voltage-max-design-microvolt = <4380000>;
+};
 
-		interrupt-parent = <&tlmm>;
-		interrupts = <65 IRQ_TYPE_EDGE_FALLING>;
+/*
+ * CPU overclock for speed bin 2. Every step is a boost OPP: they stay off
+ * until 1 is written to /sys/devices/system/cpu/cpufreq/boost.
+ */
+&cpr_opp {
+	cpr_opp_21504: opp-21504 { opp-level = <21504>; };
+	cpr_opp_23040: opp-23040 { opp-level = <23040>; };
+	cpr_opp_24000: opp-24000 { opp-level = <24000>; };
+	cpr_opp_24960: opp-24960 { opp-level = <24960>; };
+	cpr_opp_25920: opp-25920 { opp-level = <25920>; };
+	cpr_opp_26880: opp-26880 { opp-level = <26880>; };
+	cpr_opp_27840: opp-27840 { opp-level = <27840>; };
+};
 
-		pinctrl-names = "default";
-		pinctrl-0 = <&ts_int_default>;
+&cpu_opp {
+	opp-2150400 {
+		opp-hz = /bits/ 64 <2150400000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_21504>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
 
-		reset-gpios = <&tlmm 64 GPIO_ACTIVE_LOW>;
+	opp-2304000 {
+		opp-hz = /bits/ 64 <2304000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_23040>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
 
-		vcc-supply = <&pm8953_l10>;
+	opp-2400000 {
+		opp-hz = /bits/ 64 <2400000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_24000>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
 
-		touchscreen-size-x = <1080>;
-		touchscreen-size-y = <1920>;
+	opp-2496000 {
+		opp-hz = /bits/ 64 <2496000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_24960>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
+
+	opp-2592000 {
+		opp-hz = /bits/ 64 <2592000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_25920>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
+
+	opp-2688000 {
+		opp-hz = /bits/ 64 <2688000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_26880>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
+
+	opp-2784000 {
+		opp-hz = /bits/ 64 <2784000000>;
+		opp-peak-kBps = <7400000>, <787200>;
+		opp-avg-kBps = <512000>, <0>;
+		opp-supported-hw = <0x04>;
+		required-opps = <&cpr_opp_27840>;
+		clock-latency-ns = <1000000>;
+		turbo-mode;
+	};
+
+	/* Bin 7 runs this at stock, so extend the SoC entry to bin 2. */
+	opp-2208000 {
+		opp-supported-hw = <0x84>;
+		turbo-mode;
 	};
 };
 
-&pm8953_resin {
-	linux,code = <KEY_VOLUMEDOWN>;
+&ft5406_ts {
+	status = "okay";
+
+	/* Double tap to wake; the panel tells the driver when to arm it. */
+	panel = <&panel>;
+	edt,gesture-wakeup;
+
+	touchscreen-size-x = <1080>;
+	touchscreen-size-y = <1920>;
+};
+
+&gpu_opp_table {
+	opp-725000000 {
+		opp-hz = /bits/ 64 <725000000>;
+		opp-supported-hw = <0xff>;
+		opp-avg-kBps = <0>, <50000>;
+		opp-peak-kBps = <7449600>, <500000>;
+		required-opps = <&rpmpd_opp_turbo>;
+	};
+};
+
+&gpu_zap_shader {
+	firmware-name = "qcom/msm8953/xiaomi/tissot/a506_zap.mdt";
+};
+
+&max98927_codec {
+	status = "okay";
+
+	reset-gpios = <&tlmm 86 GPIO_ACTIVE_LOW>;
+};
+
+&panel {
+	compatible = "xiaomi,tissot-panel";
+};
+
+&pmi8950_haptics {
+	qcom,actuator-type = <HAP_TYPE_ERM>;
+	qcom,brake-pattern = <0x3 0x3 0x0 0x0>;
+	qcom,wave-play-rate-us = <5263>;
+	qcom,wave-shape = <HAP_WAVE_SQUARE>;
+
 	status = "okay";
 };
 
 &pmi8950_wled {
-	qcom,num-strings = <2>;
 	qcom,external-pfet;
 	qcom,cabc;
-
-	status = "okay";
 };
 
-&rpm_requests {
-	regulators {
-		compatible = "qcom,rpm-pm8953-regulators";
+&q6afedai {
+	dai@127 {
+		reg = <QUINARY_MI2S_RX>;
+		qcom,sd-lines = <0 1>;
+	};
+};
 
-		vdd_s1-supply = <&vph_pwr>;
-		vdd_s2-supply = <&vph_pwr>;
-		vdd_s3-supply = <&vph_pwr>;
-		vdd_s4-supply = <&vph_pwr>;
-		vdd_s5-supply = <&vph_pwr>;
-		vdd_s6-supply = <&vph_pwr>;
-		vdd_s7-supply = <&vph_pwr>;
-		vdd_l1-supply = <&pm8953_s3>;
-		vdd_l2_l3-supply = <&pm8953_s3>;
-		vdd_l4_l5_l6_l7_l16_l19-supply = <&pm8953_s4>;
-		vdd_l8_l11_l12_l13_l14_l15-supply = <&vph_pwr>;
-		vdd_l9_l10_l17_l18_l22-supply = <&vph_pwr>;
+&sdhc_2 {
+	cd-gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
+};
 
-		pm8953_s1: s1 {
-			regulator-min-microvolt = <870000>;
-			regulator-max-microvolt = <1156000>;
+&sound_card {
+	status = "okay";
+
+	model = "xiaomi-tissot";
+
+	pinctrl-names = "default", "sleep";
+	pinctrl-0 = <&cdc_pdm_lines_default
+		     &cdc_pdm_lines_2_default
+		     &cdc_pdm_comp_lines_default
+		     &pri_mi2s_default
+		     &pri_mi2s_ws_default>;
+	pinctrl-1 = <&cdc_pdm_lines_sleep
+	             &cdc_pdm_lines_2_sleep
+	             &cdc_pdm_comp_lines_sleep
+	             &pri_mi2s_sleep
+	             &pri_mi2s_ws_default>;
+
+	aux-devs = <&headphones_amp>;
+	audio-routing =
+		"AMIC1", "MIC BIAS External1",
+		"AMIC2", "MIC BIAS Internal2",
+		"AMIC3", "MIC BIAS External1",
+		"MM_DL1", "MultiMedia1 Playback",
+		"MM_DL3", "MultiMedia3 Playback",
+		"MM_DL4", "MultiMedia4 Playback",
+		"MultiMedia2 Capture", "MM_UL2";
+
+	quinary-mi2s-dai-link {
+		link-name = "Quinary MI2S";
+		cpu {
+			sound-dai = <&q6afedai QUINARY_MI2S_RX>;
 		};
 
-		pm8953_s3: s3 {
-			regulator-min-microvolt = <1224000>;
-			regulator-max-microvolt = <1224000>;
+		platform {
+			sound-dai = <&q6routing>;
 		};
 
-		pm8953_s4: s4 {
-			regulator-min-microvolt = <1900000>;
-			regulator-max-microvolt = <2050000>;
-		};
-
-		pm8953_l1: l1 {
-			regulator-min-microvolt = <1000000>;
-			regulator-max-microvolt = <1000000>;
-		};
-
-		pm8953_l2: l2 {
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1225000>;
-		};
-
-		pm8953_l3: l3 {
-			regulator-min-microvolt = <925000>;
-			regulator-max-microvolt = <925000>;
-		};
-
-		pm8953_l5: l5 {
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-		};
-
-		pm8953_l6: l6 {
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-		};
-
-		pm8953_l7: l7 {
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1900000>;
-		};
-
-		pm8953_l8: l8 {
-			regulator-min-microvolt = <2900000>;
-			regulator-max-microvolt = <2900000>;
-		};
-
-		pm8953_l9: l9 {
-			regulator-min-microvolt = <3300000>;
-			regulator-max-microvolt = <3300000>;
-		};
-
-		pm8953_l10:l10 {
-			regulator-min-microvolt = <2850000>;
-			regulator-max-microvolt = <2850000>;
-		};
-
-		pm8953_l11: l11 {
-			regulator-min-microvolt = <2950000>;
-			regulator-max-microvolt = <2950000>;
-		};
-
-		pm8953_l12: l12 {
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <2950000>;
-		};
-
-		pm8953_l13: l13 {
-			regulator-min-microvolt = <3125000>;
-			regulator-max-microvolt = <3125000>;
-		};
-
-		pm8953_l16: l16 {
-			regulator-min-microvolt = <1800000>;
-			regulator-max-microvolt = <1800000>;
-		};
-
-		pm8953_l17: l17 {
-			regulator-min-microvolt = <2750000>;
-			regulator-max-microvolt = <2850000>;
-		};
-
-		pm8953_l19: l19 {
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1350000>;
-		};
-
-		pm8953_l22: l22 {
-			regulator-min-microvolt = <2800000>;
-			regulator-max-microvolt = <2800000>;
-		};
-
-		pm8953_l23: l23 {
-			regulator-min-microvolt = <1200000>;
-			regulator-max-microvolt = <1225000>;
+		codec {
+			sound-dai = <&max98927_codec>;
 		};
 	};
 };
 
-&sdhc_1 {
-	vmmc-supply = <&pm8953_l8>;
-	vqmmc-supply = <&pm8953_l5>;
+&spmi_bus {
+	pmic@2 {
+		flash_enable: pon@800 {
+			compatible = "qcom,pmi8950-flash-pon";
+			reg = <0x800>;
+			regulator-name = "pmi8950-flash-enable";
+		};
+	};
 
-	status = "okay";
-};
+	pmic@3 {
+		led-controller@d300 {
+			compatible = "qcom,pmi8950-flash-led";
+			reg = <0xd300>;
+			flash-enable-supply = <&flash_enable>;
+			#address-cells = <1>;
+			#size-cells = <0>;
 
-&sdhc_2 {
-	vmmc-supply = <&pm8953_l11>;
-	vqmmc-supply = <&pm8953_l12>;
+			led@0 {
+				reg = <0>;
+				function = LED_FUNCTION_TORCH;
+				function-enumerator = <0>;
+				color = <LED_COLOR_ID_WHITE>;
+				led-max-microamp = <120000>;
+			};
 
-	cd-gpios = <&tlmm 133 GPIO_ACTIVE_HIGH>;
-
-	pinctrl-names = "default", "sleep";
-	pinctrl-0 = <&sdc2_clk_on &sdc2_cmd_on &sdc2_data_on &sdc2_cd_on>;
-	pinctrl-1 = <&sdc2_clk_off &sdc2_cmd_off &sdc2_data_off &sdc2_cd_off>;
-
-	status = "okay";
+			led@1 {
+				reg = <1>;
+				function = LED_FUNCTION_TORCH;
+				function-enumerator = <1>;
+				color = <LED_COLOR_ID_WHITE>;
+				led-max-microamp = <120000>;
+			};
+		};
+	};
 };
 
 &tlmm {
@@ -302,11 +397,47 @@
 		bias-pull-up;
 	};
 
-	ts_int_default: ts-int-default-state {
-		pins = "gpio65";
+	pri_mi2s_default: pri-mi2s-default-state {
+		pins = "gpio88", "gpio91", "gpio93";
+		function = "pri_mi2s";
+		drive-strength = <8>;
+		bias-disable;
+	};
+
+	pri_mi2s_sleep: pri-mi2s-sleep-state {
+		pins = "gpio88", "gpio91", "gpio93";
+		function = "pri_mi2s";
+		drive-strength = <2>;
+		bias-pull-down;
+	};
+
+	cam_rear_default: cam-rear-default-state {
+		pins = "gpio33", "gpio62";
 		function = "gpio";
 		drive-strength = <2>;
-		bias-pull-up;
+		bias-disable;
+	};
+
+	cam_tele_reset_default: cam-tele-reset-default-state {
+		pins = "gpio41";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	cam_front_reset_default: cam-front-reset-default-state {
+		pins = "gpio129";
+		function = "gpio";
+		drive-strength = <2>;
+		bias-disable;
+	};
+
+	headphones_amp_default: headphones-switch-default-state {
+		pins = "gpio141";
+		function = "gpio";
+		drive-strength = <16>;
+		bias-disable;
+		output-low;
 	};
 };
 
@@ -317,11 +448,357 @@
 	status = "okay";
 };
 
-&usb3 {
+&wcnss_iris {
+	compatible = "qcom,wcn3680";
+};
+
+&wcd_codec {
+	qcom,mbhc-vthreshold-high = <91 259 488 488 488>;
+	qcom,mbhc-vthreshold-low = <91 259 488 488 488>;
+};
+
+/*
+ * All eight CPUs share the cooling device registered on CPU0. States count
+ * down from 2784 MHz: 8 is 2016 MHz, 15 is 652.8 MHz. Drop the boost steps
+ * at 80 C and go to the lowest frequency at 88 C.
+ */
+&{/thermal-zones/cpu0-thermal} {
+	trips {
+		cpu0_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu0_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu1-thermal} {
+	trips {
+		cpu1_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu1_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu2-thermal} {
+	trips {
+		cpu2_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu2_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu3-thermal} {
+	trips {
+		cpu3_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu3_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu4-thermal} {
+	trips {
+		cpu4_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu4_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu5-thermal} {
+	trips {
+		cpu5_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu5_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu6-thermal} {
+	trips {
+		cpu6_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu6_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+&{/thermal-zones/cpu7-thermal} {
+	trips {
+		cpu7_backstop: trip-point1 {
+			temperature = <88000>;
+			hysteresis = <2000>;
+			type = "passive";
+		};
+	};
+
+	cooling-maps {
+		map0 {
+			cooling-device = <&cpu0 8 THERMAL_NO_LIMIT>;
+		};
+
+		map1 {
+			trip = <&cpu7_backstop>;
+			cooling-device = <&cpu0 15 15>;
+		};
+	};
+};
+
+/* The boost steps need more than the stock 1065 mV. */
+&vreg_apc {
+	regulator-max-microvolt = <1140000>;
+};
+
+&gpu {
+	/*
+	 * Keep the CPUs out of power collapse (270 us) while the GPU is
+	 * powered, as the stock KGSL device tree did (213 us).
+	 */
+	qcom,pm-qos-active-latency = <200>;
+};
+
+/* Only counts while something holds /dev/watchdog open. */
+&apss_wdt {
 	status = "okay";
 };
 
-&usb3_dwc3 {
-	/delete-property/ usb-role-switch;
-	dr_mode = "peripheral";
+&pm8953_pwrkey {
+	qcom,warm-reset-on-crash;
+};
+
+&camss {
+	vdda-supply = <&pm8953_s3>;
+	status = "okay";
+
+	ports {
+		port@0 {
+			reg = <0>;
+
+			csiphy0_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&rear_cam_ep>;
+			};
+		};
+
+		port@1 {
+			reg = <1>;
+
+			csiphy1_ep: endpoint {
+				data-lanes = <0 1 2 3>;
+				remote-endpoint = <&tele_cam_ep>;
+			};
+		};
+
+		port@2 {
+			reg = <2>;
+
+			csiphy2_ep: endpoint {
+				data-lanes = <0 1>;
+				remote-endpoint = <&front_cam_ep>;
+			};
+		};
+	};
+};
+
+&cci {
+	status = "okay";
+};
+
+&cci_i2c0 {
+	cam_rear_lens: actuator@c {
+		compatible = "dongwoon,dw9763";
+		reg = <0x0c>;
+		vdd-supply = <&pm8953_l17>;
+		dongwoon,sac-mode = <6>;
+		/* SAC time of the lens, from the stock settings */
+		dongwoon,vcm-prescale = <0x37>;
+	};
+
+	/* Rear wide camera */
+	camera-sensor@10 {
+		compatible = "ovti,ov12a10";
+		reg = <0x10>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK0_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 33 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&cam_rear_default>, <&camss_mclk0_default>;
+		pinctrl-names = "default";
+
+		vdda-supply = <&cam_rear_vana>;
+		vddd-supply = <&pm8953_l2>;
+		vddio-supply = <&pm8953_l6>;
+
+		lens-focus = <&cam_rear_lens>;
+
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			rear_cam_ep: endpoint {
+				remote-endpoint = <&csiphy0_ep>;
+				link-frequencies = /bits/ 64 <498000000 292000000>;
+			};
+		};
+	};
+};
+
+&cci_i2c1 {
+	cam_tele_lens: actuator@e {
+		compatible = "dongwoon,dw9763";
+		reg = <0x0e>;
+		vdd-supply = <&pm8953_l17>;
+		dongwoon,sac-mode = <6>;
+		/* SAC time of the lens, from the stock settings */
+		dongwoon,vcm-prescale = <0x2a>;
+	};
+
+	/* Rear tele camera */
+	camera-sensor@36 {
+		compatible = "ovti,ov13880";
+		reg = <0x36>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK2_CLK>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK2_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 41 GPIO_ACTIVE_LOW>;
+
+		lens-focus = <&cam_tele_lens>;
+
+		pinctrl-0 = <&cam_tele_reset_default>, <&camss_mclk2_default>;
+		pinctrl-names = "default";
+
+		vdda-supply = <&pm8953_l22>;
+		vddd-supply = <&pm8953_l2>;
+		vddio-supply = <&pm8953_l6>;
+
+		rotation = <270>;
+		orientation = <1>;
+
+		port {
+			tele_cam_ep: endpoint {
+				remote-endpoint = <&csiphy1_ep>;
+				link-frequencies = /bits/ 64 <498000000 384000000>;
+			};
+		};
+	};
+
+	/* Front camera */
+	camera-sensor@2d {
+		compatible = "samsung,s5k5e8yx";
+		reg = <0x2d>;
+
+		clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		assigned-clocks = <&gcc GCC_CAMSS_MCLK1_CLK>;
+		assigned-clock-rates = <24000000>;
+
+		reset-gpios = <&tlmm 129 GPIO_ACTIVE_LOW>;
+
+		pinctrl-0 = <&cam_front_reset_default>, <&camss_mclk1_default>;
+		pinctrl-names = "default";
+
+		vdda-supply = <&pm8953_l22>;
+		vddd-supply = <&pm8953_l23>;
+		vddio-supply = <&pm8953_l6>;
+
+		rotation = <90>;
+		orientation = <0>;
+
+		port {
+			front_cam_ep: endpoint {
+				remote-endpoint = <&csiphy2_ep>;
+				link-frequencies = /bits/ 64 <420000000>;
+			};
+		};
+	};
 };
