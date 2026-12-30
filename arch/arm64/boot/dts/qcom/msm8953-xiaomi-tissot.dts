@@ -5,6 +5,7 @@
  */
 /dts-v1/;
 
+#include <dt-bindings/pinctrl/qcom,pmic-mpp.h>
 #include "msm8953-xiaomi-common.dtsi"
 
 /delete-node/ &adsp_fw_mem;
@@ -20,6 +21,13 @@
 	model = "Xiaomi Mi A1";
 	compatible = "xiaomi,tissot", "qcom,msm8953";
 	qcom,board-id = <0x1000b 0x00>;
+
+	case_therm: thermal-sensor-case {
+		compatible = "generic-adc-thermal";
+		#thermal-sensor-cells = <0>;
+		io-channels = <&pm8953_vadc VADC_P_MUX4_1_1>;
+		io-channel-names = "sensor-channel";
+	};
 
 	headphones_amp: analog-amplifier {
 		compatible = "simple-audio-amplifier";
@@ -405,6 +413,13 @@
 	qcom,mbhc-vthreshold-low = <91 259 488 488 488>;
 };
 
+/* Temperature of the case, only for reading: no trips and no cooling. */
+&{/thermal-zones} {
+	case-thermal {
+		thermal-sensors = <&case_therm>;
+	};
+};
+
 /*
  * All eight CPUs share the cooling device registered on CPU0. States count
  * down from 2112 MHz: 1 is 2016 MHz, 8 is 652.8 MHz. Drop the overclock
@@ -609,8 +624,33 @@
 	regulator-max-microvolt = <1200000>;
 };
 
+/* MPP4 carries the case thermistor to the ADC. */
+&pm8953_mpps {
+	status = "okay";
+
+	case_therm_default: case-therm-default-state {
+		pins = "mpp4";
+		function = "analog";
+		input-enable;
+		qcom,amux-route = <PMIC_MPP_AMUX_ROUTE_CH8>;
+	};
+};
+
 &pm8953_pwrkey {
 	qcom,warm-reset-on-crash;
+};
+
+&pm8953_vadc {
+	pinctrl-names = "default";
+	pinctrl-0 = <&case_therm_default>;
+
+	channel@13 {
+		reg = <VADC_P_MUX4_1_1>;
+		qcom,pre-scaling = <1 1>;
+		qcom,ratiometric;
+		qcom,hw-settle-time = <200>;
+		label = "case_therm";
+	};
 };
 
 &camss {
